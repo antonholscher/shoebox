@@ -33,6 +33,8 @@ enum Diagnostics {
     static func clear() { queue.async { try? FileManager.default.removeItem(at: file) } }
 
     static func code(_ error: any Error) -> String {
+        // Codes only: Apple's descriptions can contain file names. The app's own drive errors cannot.
+        if let error = error as? VolumeError { return "\(error)" }
         let error = error as NSError
         return "\(error.domain) \(error.code)"
     }
@@ -63,7 +65,7 @@ enum Diagnostics {
             let speed = { (time: Duration) in Int(Double(megabytes) / max(0.001, time / .seconds(1))) }
             return "write \(speed(write)) MB/s, read back \(speed(read)) MB/s, free \(try volume.freeBytes() ?? -1)"
         } catch {
-            return "drive test failed: \(error)"
+            return "drive test failed: \(code(error))"
         }
     }
 }

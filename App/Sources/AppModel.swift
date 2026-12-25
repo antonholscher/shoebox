@@ -180,7 +180,7 @@ final class AppModel {
                 + "estimate=\(plan.isEstimate), \(Int(Date().timeIntervalSince(started))) s")
         } catch is CancellationError {
         } catch {
-            Diagnostics.log("scan failed: \(error)")
+            Diagnostics.log("scan failed: \(Diagnostics.code(error))")
             let backup = drive.backup
             if await Task.detached(operation: { backup.isStillConnected() }).value {
                 // Keep the drive: reopening it by itself would only fail again, over and over.
@@ -207,8 +207,7 @@ final class AppModel {
         report = nil; review = nil; deletion = nil
         startWhenReady = false
         pausedInBackground = false
-        var limit = Int64.max
-        if case .oldestFitting(let bytes) = scope { limit = bytes }
+        let limit = if case .oldestFitting(let bytes) = scope { bytes } else { Int64.max }
         background = .waiting
         activity = .backingUp(BackupProgress(phase: .copying, done: 0, total: assets.count, fraction: 0))
         stop = StopSignal()
@@ -227,13 +226,14 @@ final class AppModel {
         let started = Date()
         Diagnostics.log("backup started: \(assets.count) items")
 
+        let onProgress: ProgressHandler = { [weak self] progress in
+            Task { @MainActor in self?.show(progress) }
+        }
         Task {
             let result = await Task.detached {
                 // Holds on to iOS's permission for the drive until the work is done.
                 defer { withExtendedLifetime(drive) {} }
-                return await engine.run(assets, limit: limit, stop: stop) { progress in
-                    Task { @MainActor [weak self] in self?.show(progress) }
-                }
+                return await engine.run(assets, limit: limit, stop: stop, progress: onProgress)
             }.value
             let seconds = max(1, Date().timeIntervalSince(started))
             Diagnostics.log("backup ended: copied=\(result.copied) known=\(result.recognized) icloud=\(result.notOnPhone.count) "
@@ -296,7 +296,7 @@ final class AppModel {
             Diagnostics.log("review: \(found.ready.count) ready, kept \(found.kept.map { "\($0.key.rawValue)=\($0.value)" }.sorted())")
         } catch is CancellationError {
         } catch {
-            Diagnostics.log("review failed: \(error)")
+            Diagnostics.log("review failed: \(Diagnostics.code(error))")
             alert = "The drive could not be read, so nothing was removed. Plug it in again and retry."
         }
         UIApplication.shared.isIdleTimerDisabled = false
@@ -327,7 +327,7 @@ final class AppModel {
                     }.value
                 } while UIApplication.shared.applicationState != .active
             } catch {
-                Diagnostics.log("last check failed: \(error)")
+                Diagnostics.log("last check failed: \(Diagnostics.code(error))")
                 result.message = "The drive was disconnected, so the rest was kept on your iPhone."
                 break
             }

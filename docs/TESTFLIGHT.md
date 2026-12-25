@@ -37,4 +37,6 @@ On an iPhone, the `.p8` file may not open. In Files, rename it to end in `.txt`,
 2. In App Store Connect, open the app's **TestFlight** tab, create an **Internal Testing** group and add yourself.
 3. Install Apple's TestFlight app on the iPhone and accept the invitation. Each build works for 90 days.
 
+If a run is cancelled after about 15 minutes with "not acquired by Runner", GitHub had no free Mac. Nothing is wrong with the app: tap **Re-run jobs**.
+
 If the key ever leaks, revoke it at once under **Team Keys**.

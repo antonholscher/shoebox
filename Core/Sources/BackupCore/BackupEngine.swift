@@ -406,7 +406,7 @@ public final class BackupEngine: Sendable {
         case SourceError.assetMissing: "This item was removed from Photos during the backup."
         case SourceError.stalled: "Photos stopped responding while reading this item."
         case SourceError.unreadable(let text): text
-        default: "Photos could not read this item (\(error.localizedDescription))."
+        default: "Photos could not read this item (\((error as NSError).domain) \((error as NSError).code))."
         }
     }
 
