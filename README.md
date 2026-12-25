@@ -1,6 +1,6 @@
-# Photo Backup
+# Keepsake
 
-An iPhone app that copies your photos and videos to a USB-C drive, checks every copy, and can then remove them from the phone. No cloud, no account, no networking code. "Shoebox" is a placeholder name.
+Your memories, on a drive you own. An iPhone app that copies your photos and videos to a USB-C drive, checks every copy, and can then remove them from the phone. No cloud, no account, no networking code. "Keepsake" is a working name, set in one place: `APP_DISPLAY_NAME` in `project.yml`.
 
 **Status:** first draft. The backup logic is tested, but nothing has been tried on a real iPhone with a real drive yet. Do not remove photos you care about before the checks in [docs/DEVICE_TESTS.md](docs/DEVICE_TESTS.md) have passed.
 

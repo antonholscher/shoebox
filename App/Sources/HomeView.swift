@@ -2,6 +2,9 @@ import BackupCore
 import Photos
 import SwiftUI
 
+/// Set once, in project.yml.
+let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Photo Backup"
+
 func size(_ bytes: Int64) -> String { bytes.formatted(.byteCount(style: .file)) }
 
 struct HomeView: View {
@@ -34,7 +37,7 @@ struct HomeView: View {
                 .frame(maxWidth: 560)
                 .frame(maxWidth: .infinity)
             }
-            .navigationTitle("Photo Backup")
+            .navigationTitle(appName)
             .toolbar {
                 NavigationLink { DiagnosticsView() } label: { Label("Diagnostics", systemImage: "stethoscope") }
             }
@@ -67,7 +70,7 @@ struct HomeView: View {
         Card(icon: "photo.on.rectangle.angled", title: "Allow access to all photos") {
             Text(model.photoAccess == .limited
                  ? "You have shared only some photos, so a backup would miss the rest. Choose Full Access in Settings."
-                 : "The app copies your photos to your own drive. It has no internet features and sends nothing anywhere.")
+                 : "Keep your memories on a drive you own. The app copies every photo and video there. It has no internet features and sends nothing anywhere.")
             if model.photoAccess == .notDetermined {
                 BigButton("Continue") { Task { await model.requestPhotoAccess() } }
             } else {

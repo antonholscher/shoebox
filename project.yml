@@ -8,7 +8,7 @@ packages:
 settings:
   base:
     # The name under the icon. Change it here and nowhere else.
-    APP_DISPLAY_NAME: Shoebox
+    APP_DISPLAY_NAME: Keepsake
     # Permanent once the first build has been uploaded to Apple.
     APP_BUNDLE_ID: com.example.photobackup
     MARKETING_VERSION: "0.1"
