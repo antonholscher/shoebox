@@ -60,13 +60,15 @@ public final class BackupEngine: Sendable {
     private let source: any PhotoSource
     private let drive: BackupDrive
     private let calendar: Calendar
+    private let progressInterval: Double
     private var volume: any BackupVolume { drive.volume }
 
     static let checkpointEvery = 50
     static let checkpointBytes: Int64 = 1_000_000_000
     static let maxTroubleInARow = 5
 
-    public init(source: any PhotoSource, drive: BackupDrive, timeZone: TimeZone = .current) {
+    public init(source: any PhotoSource, drive: BackupDrive, timeZone: TimeZone = .current, progressInterval: Double = 0.2) {
+        self.progressInterval = progressInterval
         self.source = source
         self.drive = drive
         // Folder names must not depend on the phone's calendar setting, such as Buddhist years.
@@ -101,7 +103,7 @@ public final class BackupEngine: Sendable {
             if let record, try await isCurrent(record, asset, index: &index) {
                 if record.isComplete { known.append(asset) } else { incomplete.append(asset) }
             } else {
-                let size = try await newBytes(of: asset, month: month, block: block, index: &index)
+                let size = try await newBytes(of: asset, month: month, block: block, mustCopy: record?.needsCopy == true, index: &index)
                 isEstimate = isEstimate || size.isEstimate
                 new.append(PlannedAsset(summary: asset, month: month, bytes: size.bytes))
                 year.new += 1
@@ -123,7 +125,7 @@ public final class BackupEngine: Sendable {
     }
 
     private func newBytes(
-        of asset: AssetSummary, month: CaptureMonth, block: Int64, index: inout FolderIndex
+        of asset: AssetSummary, month: CaptureMonth, block: Int64, mustCopy: Bool, index: inout FolderIndex
     ) async throws -> (bytes: Int64, isEstimate: Bool) {
         guard source.reportsSizes, let files = try? await source.files(of: asset.id), !files.resources.isEmpty,
               files.resources.allSatisfy({ $0.knownBytes != nil })
@@ -133,7 +135,7 @@ public final class BackupEngine: Sendable {
         for (resource, name) in zip(files.resources, FileNaming.names(for: files.resources)) {
             let size = resource.knownBytes ?? 0
             let probablyThere = entries[FileNaming.key(name)]?.bytes == size
-            if !probablyThere { bytes += (size + block - 1) / block * block }
+            if mustCopy || !probablyThere { bytes += (size + block - 1) / block * block }
         }
         return (bytes, false)
     }
@@ -147,12 +149,14 @@ public final class BackupEngine: Sendable {
         var report = BackupReport()
         drive.forgetChecks()
         var index = FolderIndex(volume: volume)
+        let block = volume.blockBytes
+        var spaceUsed: Int64 = 0
         var trouble = 0, sinceCheckpoint = 0, bytesSinceCheckpoint: Int64 = 0
-        let meter = Meter(phase: .copying, sizes: assets.map(\.bytes), report: progress)
+        let meter = Meter(phase: .copying, sizes: assets.map(\.bytes), interval: progressInterval, report: progress)
 
         loop: for (position, asset) in assets.enumerated() {
             meter.begin(position)
-            if asset.bytes > limit - report.copiedBytes {
+            if asset.bytes > limit - spaceUsed {
                 report.stop = .reachedLimit
                 report.remaining = assets.count - position
                 break
@@ -160,7 +164,9 @@ public final class BackupEngine: Sendable {
             do {
                 try stop.check()
                 let flush = sinceCheckpoint + 1 >= Self.checkpointEvery || bytesSinceCheckpoint >= Self.checkpointBytes
-                let (written, isComplete) = try await backUp(asset, index: &index, flush: flush, stop: stop, meter: meter)
+                let (written, isComplete) = try await backUp(asset, index: &index, flush: flush, stop: stop, meter: meter) {
+                    spaceUsed += ($0 + block - 1) / block * block
+                }
                 trouble = 0
                 if !isComplete { report.incomplete += 1 }
                 if let written {
@@ -185,7 +191,8 @@ public final class BackupEngine: Sendable {
                     // The folder may have changed under us, so look again next time.
                     index = FolderIndex(volume: volume)
                     report.failures.append(.init(asset: asset.summary.id, name: nil, reason: Self.explain(error)))
-                    if error != .fileTooLarge { trouble += 1 }
+                    // These concern single files; the drive itself is fine.
+                    if ![.fileTooLarge, .notAFolder, .nameTaken].contains(error) { trouble += 1 }
                     if trouble >= Self.maxTroubleInARow { report.stop = .driveTrouble }
                 }
             } catch let error as CopyMismatch {
@@ -213,7 +220,8 @@ public final class BackupEngine: Sendable {
 
     /// Returns the bytes written, or nil for them when every file was already on the drive.
     private func backUp(
-        _ planned: PlannedAsset, index: inout FolderIndex, flush: Bool, stop: StopSignal, meter: Meter
+        _ planned: PlannedAsset, index: inout FolderIndex, flush: Bool, stop: StopSignal, meter: Meter,
+        wrote: (Int64) -> Void
     ) async throws -> (written: Int64?, isComplete: Bool) {
         let asset = planned.summary
         let files = try await source.files(of: asset.id)
@@ -278,6 +286,7 @@ public final class BackupEngine: Sendable {
             try index.add(path, bytes: digest.bytes)
             placed[i] = Self.fileRecord(resource, path: path, digest: digest)
             written += digest.bytes
+            wrote(digest.bytes)
         }
 
         let record = AssetRecord(
@@ -422,7 +431,7 @@ public final class BackupEngine: Sendable {
         var ready: [String: DeletionReview.Item] = [:]
         var order: [String] = []
         let meter = Meter(phase: .checking,
-                          sizes: candidates.map { drive.record(for: $0.id)?.bytes ?? 0 }, report: progress)
+                          sizes: candidates.map { drive.record(for: $0.id)?.bytes ?? 0 }, interval: progressInterval, report: progress)
 
         for (position, asset) in candidates.enumerated() {
             try stop.check()
@@ -432,7 +441,8 @@ public final class BackupEngine: Sendable {
                 if [.damagedOnDrive, .missingFromDrive, .changedSinceBackup].contains(reason),
                    var record = drive.record(for: asset.id), record.needsCopy != true {
                     record.needsCopy = true
-                    try drive.save(record, flush: false)
+                    // On a full drive the note is lost, but the item is kept either way.
+                    do { try drive.save(record, flush: false) } catch VolumeError.full {}
                 }
             } else {
                 ready[asset.id] = .init(summary: asset, bytes: drive.record(for: asset.id)?.bytes ?? 0)
@@ -446,7 +456,7 @@ public final class BackupEngine: Sendable {
             if ready.removeValue(forKey: asset) != nil { review.kept[.partOfKeptBurst, default: 0] += 1 }
         }
         review.ready = order.compactMap { ready[$0] }
-        try drive.checkpoint()
+        do { try drive.checkpoint() } catch VolumeError.full {}
         return review
     }
 
@@ -514,7 +524,7 @@ public final class BackupEngine: Sendable {
             updated.isFavorite = asset.isFavorite
             updated.latitude = asset.latitude
             updated.longitude = asset.longitude
-            try drive.save(updated, flush: false)
+            do { try drive.save(updated, flush: false) } catch VolumeError.full { return .noRoomForDetails }
         }
         return nil
     }
@@ -530,7 +540,7 @@ public final class BackupEngine: Sendable {
 
 public enum KeepReason: String, Hashable, Sendable, CaseIterable {
     case favorite, notBackedUp, changedSinceBackup, incomplete, unreadable
-    case missingFromDrive, damagedOnDrive, raw, partOfKeptBurst, protectedByPhotos
+    case missingFromDrive, damagedOnDrive, noRoomForDetails, raw, partOfKeptBurst, protectedByPhotos
 }
 
 public struct DeletionReview: Sendable {
@@ -552,16 +562,18 @@ final class Meter: Sendable {
         var weightBefore = 0.0
         var movedInAsset = 0.0
         var movedTotal: Int64 = 0
-        var lastReport: Int64 = 0
+        var lastReport: ContinuousClock.Instant?
     }
 
     private let phase: BackupProgress.Phase
     private let weights: [Double]
     private let totalWeight: Double
+    private let interval: Duration
     private let report: ProgressHandler
     private let state = Locked(State())
 
-    init(phase: BackupProgress.Phase, sizes: [Int64], report: @escaping ProgressHandler) {
+    init(phase: BackupProgress.Phase, sizes: [Int64], interval: Double, report: @escaping ProgressHandler) {
+        self.interval = .seconds(interval)
         self.phase = phase
         // A small floor lets tiny or unknown items count too.
         weights = sizes.map { Double(max($0, 50_000)) * 2 }
@@ -575,21 +587,27 @@ final class Meter: Sendable {
         let update: BackupProgress? = state.with {
             $0.movedInAsset += Double(bytes)
             $0.movedTotal += bytes
-            guard $0.movedTotal - $0.lastReport >= 1_000_000 else { return nil }
-            $0.lastReport = $0.movedTotal
-            return progress($0)
+            return dueReport(&$0)
         }
         if let update { report(update) }
     }
 
     func finish(_ position: Int) {
-        let update = state.with { state -> BackupProgress in
+        let update = state.with { state -> BackupProgress? in
             state.weightBefore += weights[position]
             state.movedInAsset = 0
             state.position = position + 1
-            return progress(state)
+            return position + 1 == weights.count ? progress(state) : dueReport(&state)
         }
-        report(update)
+        if let update { report(update) }
+    }
+
+    /// A few updates per second are plenty, and more would keep the screen's thread busy.
+    private func dueReport(_ state: inout State) -> BackupProgress? {
+        let now = ContinuousClock.now
+        if let last = state.lastReport, now - last < interval { return nil }
+        state.lastReport = now
+        return progress(state)
     }
 
     private func progress(_ state: State) -> BackupProgress {

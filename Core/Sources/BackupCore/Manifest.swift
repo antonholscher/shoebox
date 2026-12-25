@@ -119,6 +119,7 @@ public final class BackupDrive: @unchecked Sendable {
     }
 
     public func record(for assetID: String) -> AssetRecord? { state.with { $0.records[assetID] } }
+    public var recordCount: Int { state.with { $0.records.count } }
     public var records: [AssetRecord] { state.with { Array($0.records.values) } }
 
     func save(_ record: AssetRecord, flush: Bool) throws {
@@ -145,16 +146,16 @@ public final class BackupDrive: @unchecked Sendable {
 
     func markChecked(_ path: DrivePath, _ digest: FileDigest) throws {
         guard let entry = try volume.entry(at: path) else { return }
-        state.with { $0.checked[FileNaming.key(path.text)] = (digest, entry) }
+        state.with { $0.checked[path.text] = (digest, entry) }
     }
 
     func checkedDigest(_ path: DrivePath) -> FileDigest? {
-        state.with { $0.checked[FileNaming.key(path.text)]?.digest }
+        state.with { $0.checked[path.text]?.digest }
     }
 
     /// Whether the file matched its record when it was read, and has not been touched since.
     func isProven(_ file: FileRecord) throws -> Bool {
-        guard let checked = state.with({ $0.checked[FileNaming.key(file.path.text)] }) else { return false }
+        guard let checked = state.with({ $0.checked[file.path.text] }) else { return false }
         return try checked.digest == file.digest && volume.entry(at: file.path) == checked.entry
     }
 

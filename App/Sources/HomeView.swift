@@ -42,7 +42,7 @@ struct HomeView: View {
                 Task { await model.pick(result) }
             }
             .sheet(isPresented: $isChoosingYears) { YearPicker() }
-            .sheet(isPresented: $isFreeingSpace) { FreeSpaceView() }
+            .sheet(isPresented: $isFreeingSpace, onDismiss: model.clearReview) { FreeSpaceView() }
             .alert("Something went wrong", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
                 Button("OK") {}
             } message: { Text(model.alert ?? "") }
@@ -128,7 +128,7 @@ struct HomeView: View {
                     Text("\(known) items on this iPhone are also on \(model.drive?.name ?? "the drive").")
                         .accessibilityIdentifier("allBackedUp")
                 }
-                Text("The backup holds \(model.drive?.backup.records.count ?? 0) items in total.").foregroundStyle(.secondary)
+                Text("The backup holds \(model.drive?.backup.recordCount ?? 0) items in total.").foregroundStyle(.secondary)
                 incompleteNote(plan)
             }
         } else {
@@ -211,6 +211,7 @@ struct YearPicker: View {
                             Text("Too large by \(size(missing))").foregroundStyle(.orange)
                         }
                         BigButton("Back Up \(size(bytes))") { model.backUp(.years(chosen)); dismiss() }
+                            .disabled(model.isBusy)
                     }
                     .padding().background(.bar)
                 }

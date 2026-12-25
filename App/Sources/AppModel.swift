@@ -44,6 +44,8 @@ final class AppModel {
     var alert: String?
     private var startWhenReady = false
     private var needsRescan = false
+    private var wasAway = false
+    private var wantsReview = false
 
     private let library = PhotoLibrary()
     private var stop = StopSignal()
@@ -58,6 +60,8 @@ final class AppModel {
     // MARK: Getting ready
 
     func becameActive() {
+        // Photos may have been taken or edited in the meantime.
+        if wasAway { needsRescan = true; wasAway = false }
         photoAccess = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         watcher?.cancel()
         watcher = Task { [weak self] in
@@ -72,8 +76,7 @@ final class AppModel {
     func enteredBackground() {
         watcher?.cancel()
         wentToBackground = true
-        // Photos may be taken or edited before the user comes back.
-        needsRescan = true
+        wasAway = true
         if isBusy { Diagnostics.log("left the app while busy, background=\(background)") }
     }
 
@@ -107,6 +110,10 @@ final class AppModel {
     }
 
     func pick(_ result: Result<URL, any Error>) async {
+        while case .scanning = activity {
+            stop.stop()
+            try? await Task.sleep(for: .milliseconds(50))
+        }
         guard !isBusy else { return }
         switch result {
         case .failure(let error): alert = error.localizedDescription
@@ -261,6 +268,7 @@ final class AppModel {
     // MARK: Freeing space
 
     func clearReview() {
+        wantsReview = false
         guard !isBusy else { return }
         review = nil
     }
@@ -268,6 +276,7 @@ final class AppModel {
     func reviewDeletion(years: Set<Int>?) async {
         guard !isBusy, let drive else { return }
         review = nil; deletion = nil
+        wantsReview = true
         reviewedYears = years
         activity = .checking(nil)
         stop = StopSignal()
@@ -283,7 +292,7 @@ final class AppModel {
                 defer { withExtendedLifetime(drive) {} }
                 return try await engine.reviewDeletion(years: years, stop: stop, progress: report)
             }.value
-            review = found
+            if wantsReview { review = found }
             Diagnostics.log("review: \(found.ready.count) ready, kept \(found.kept.map { "\($0.key.rawValue)=\($0.value)" }.sorted())")
         } catch is CancellationError {
         } catch {
@@ -292,6 +301,8 @@ final class AppModel {
         }
         UIApplication.shared.isIdleTimerDisabled = false
         activity = .idle
+        // The check may have found copies that must be saved again.
+        needsRescan = true
     }
 
     func deleteReviewed() async {

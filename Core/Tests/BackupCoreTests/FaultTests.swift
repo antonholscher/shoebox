@@ -150,6 +150,23 @@ import Testing
         #expect(report.notOnPhone.count == 3 && report.copied == 2 && report.stop == .reachedLimit && report.remaining == 1)
     }
 
+    @Test func limitCountsWholeBlocks() async throws {
+        let b = try Bench()
+        for i in 1...9 { b.library.add("\(i)", "2025-08-0\(i)", name: "\(i).jpg") }
+        let drive = try b.open(); b.volume.blockBytes = 131_072
+        let engine = b.engine(drive), limit: Int64 = 131_072 * 5
+        let report = await engine.run(try await engine.plan().new, limit: limit)
+        #expect(report.copied == 5 && report.stop == .reachedLimit)
+    }
+
+    @Test func fileInPlaceOfAYearDoesNotStopOtherYears() async throws {
+        let b = try Bench(); try b.put("2020", Data("x".utf8))
+        for i in 1...7 { b.library.add("\(i)", "2020-08-0\(i)", name: "\(i).jpg") }
+        b.library.add("z", "2025-08-01")
+        let report = try await b.backUp()
+        #expect(report.failures.count == 7 && report.copied == 1 && report.stop == nil)
+    }
+
     @Test func countsWholeBlocks() async throws {
         let b = try Bench(); b.library.add("a", "2025-01-01", data: Data(count: 10))
         let drive = try b.open(); b.volume.blockBytes = 131_072
@@ -159,7 +176,7 @@ import Testing
     @Test func progressAlwaysRisesAndEndsAtOne() async throws {
         let b = try Bench(); b.library.reportsSizes = false
         for i in 1...4 { b.library.add("\(i)", "2025-08-0\(i)", name: "\(i).mov", data: Data(count: 4_000_000)) }
-        let engine = b.engine(try b.open()); let seen = Locked<[Double]>([])
+        let engine = BackupEngine(source: b.library, drive: try b.open(), progressInterval: 0); let seen = Locked<[Double]>([])
         _ = await engine.run(try await engine.plan().new) { p in seen.with { $0.append(p.fraction) } }
         let values = seen.with { $0 }
         #expect(values.count > 10 && zip(values, values.dropFirst()).allSatisfy { $0 <= $1 } && values.last == 1)
@@ -235,6 +252,23 @@ import Testing
         b.library["diff"]!.files[0].data = Data("something else".utf8)
         let review = try await b.engine(b.open()).reviewDeletion()
         #expect(review.ready.map(\.summary.id) == ["same"] && review.kept == [.changedSinceBackup: 1])
+    }
+
+    @Test func fullDriveDoesNotBlockTheReview() async throws {
+        let b = try Bench(); b.library.add("a", "2025-08-01", name: "a.jpg"); b.library.add("b", "2025-08-02", name: "b.jpg")
+        try await b.backUp()
+        b.library["b"]!.summary.modificationDate = day("2026-01-01")
+        let drive = try b.open(); b.volume.failure = .full; b.volume.stepsUntilFailure = 0
+        let review = try await b.engine(drive).reviewDeletion()
+        #expect(review.ready.map(\.summary.id) == ["a"] && review.kept == [.noRoomForDetails: 1])
+    }
+
+    @Test func damagedCopiesCountTowardsTheSpaceNeeded() async throws {
+        let b = try Bench(); b.library.add("a", "2025-08-01", data: Data(count: 5000)); try await b.backUp()
+        try b.put("2025/08/IMG_0001.HEIC", Data(repeating: 1, count: 5000))
+        let engine = b.engine(try b.open())
+        _ = try await engine.reviewDeletion()
+        #expect(try await engine.plan().newBytes == 5000)
     }
 
     @Test func burstsAreAllOrNothing() async throws {

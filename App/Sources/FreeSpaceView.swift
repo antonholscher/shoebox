@@ -124,6 +124,7 @@ extension KeepReason {
         case .unreadable: "Could not be read"
         case .missingFromDrive: "Copy missing from drive"
         case .damagedOnDrive: "Copy on drive is damaged"
+        case .noRoomForDetails: "No room on drive for new details"
         case .raw: "RAW photos (remove in Photos)"
         case .partOfKeptBurst: "Part of a burst being kept"
         case .protectedByPhotos: "iOS does not allow removal"
