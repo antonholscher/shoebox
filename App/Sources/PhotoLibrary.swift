@@ -61,7 +61,12 @@ struct PhotoLibrary: PhotoSource {
 
     // The pools matter: a scan makes tens of thousands of these calls without a pause.
     func files(of assetID: String) async throws -> AssetFiles {
-        try autoreleasepool { try Self.listFiles(of: assetID) }
+        let start = ContinuousClock.now
+        defer {
+            let took = ContinuousClock.now - start
+            if took > .seconds(1) { Diagnostics.log("Photos took \(took.components.seconds) s to list an item") }
+        }
+        return try autoreleasepool { try Self.listFiles(of: assetID) }
     }
 
     private static func listFiles(of assetID: String) throws -> AssetFiles {

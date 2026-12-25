@@ -87,11 +87,12 @@ public final class BackupEngine: Sendable {
         var index = FolderIndex(volume: volume)
         let block = volume.blockBytes
         var new: [PlannedAsset] = [], known: [AssetSummary] = [], incomplete: [AssetSummary] = [], years: [Int: YearSummary] = [:]
-        var isEstimate = false
+        var isEstimate = false, lastReport: ContinuousClock.Instant?
 
         for (position, asset) in assets.enumerated() {
             try stop.check()
-            if position % 100 == 0 {
+            if lastReport.map({ ContinuousClock.now - $0 >= .seconds(progressInterval) }) ?? true {
+                lastReport = .now
                 progress(BackupProgress(phase: .scanning, done: position, total: assets.count,
                                         fraction: Double(position) / Double(max(1, assets.count))))
             }

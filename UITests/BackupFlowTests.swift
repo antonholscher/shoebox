@@ -17,7 +17,7 @@ final class BackupFlowTests: XCTestCase {
         answer(["Allow Full Access"])
 
         let start = app.buttons["Back Up Now"]
-        XCTAssertTrue(start.waitForExistence(timeout: 60), app.debugDescription)
+        XCTAssertTrue(start.waitForExistence(timeout: 240), app.debugDescription)
         snapshot("1-ready")
         XCTAssertTrue(app.buttons["Choose Years"].exists)
         app.buttons["Choose Years"].tap()

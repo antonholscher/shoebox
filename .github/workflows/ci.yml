@@ -49,6 +49,12 @@ jobs:
           print(next(x['udid'] for k,v in sorted(d.items(),reverse=True) if 'iOS-27-2' in k for x in v if x['name'].startswith('iPhone 1')))")
           xcrun simctl boot "$id"; xcrun simctl bootstatus "$id" -b > /dev/null
           xcrun simctl addmedia "$id" UITests/Media/*.jpg
+          # Records what the app is doing, to explain a test that waits too long.
+          (while sleep 15; do
+             pid=$(pgrep -f 'PhotoBackup.app/PhotoBackup' | head -1) && sample "$pid" 1 -file "$RUNNER_TEMP/sample.txt" > /dev/null 2>&1 \
+               && date >> "$RUNNER_TEMP/samples.txt" && grep -A220 'Call graph' "$RUNNER_TEMP/sample.txt" >> "$RUNNER_TEMP/samples.txt"
+           done) & sampler=$!
+          trap 'kill $sampler; cp "$(xcrun simctl get_app_container "$id" com.example.photobackup data)/Library/Application Support/diagnostics.txt" "$RUNNER_TEMP/" || true' EXIT
           xcodebuild test -project PhotoBackup.xcodeproj -scheme PhotoBackup -destination "id=$id" \
             -derivedDataPath DerivedData -resultBundlePath Result.xcresult | Tools/annotate.sh
       - name: Collect screenshots
@@ -56,11 +62,13 @@ jobs:
         run: |
           xcrun xcresulttool export attachments --path Result.xcresult --output-path Screenshots || exit 0
           # Small copies in the log, for reviewing without downloading.
-          for f in Screenshots/*.png; do
+          for f in $(find Screenshots -type f | while read -r f; do file -b --mime-type "$f" | grep -q '^image/' && echo "$f"; done); do
             sips -s format jpeg -s formatOptions 50 --resampleWidth 380 "$f" --out small.jpg > /dev/null
             echo "SHOT $(basename "$f") $(base64 -i small.jpg | tr -d '\n')"
           done
           cat Screenshots/manifest.json
+          echo "== Diagnostics"; cat "$RUNNER_TEMP/diagnostics.txt"
+          echo "== Samples"; tail -900 "$RUNNER_TEMP/samples.txt"
       - uses: actions/upload-artifact@v7
         if: always()
         with: { name: screenshots, path: Screenshots, if-no-files-found: ignore, retention-days: 14 }
