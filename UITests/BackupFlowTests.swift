@@ -43,8 +43,8 @@ final class BackupFlowTests: XCTestCase {
 
         app.scrollTo(app.buttons["freeSpace"]).tap()
         app.buttons["Check Photos"].tapWhenReady()
+        XCTAssertTrue(app.buttons["Choose Other Photos"].waitForExistence(timeout: 60), app.debugDescription)
         let understand = app.switches["understand"]
-        XCTAssertTrue(understand.waitForExistence(timeout: 60), app.debugDescription)
         snapshot("4-review")
         app.scrollTo(understand).switches.firstMatch.tap()
         app.scrollTo(app.buttons["remove"]).tap()

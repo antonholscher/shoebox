@@ -73,6 +73,9 @@ struct FreeSpaceView: View {
             LabeledContent("Photos from", value: model.reviewedYears.map { $0.map(yearName).joined(separator: ", ") } ?? "All years")
             LabeledContent("Can be removed", value: "\(review.ready.count)")
             LabeledContent("Space", value: size(review.readyBytes))
+            if review.photosNotResponding {
+                Text("Photos stopped responding. Close the app completely and open it again, or restart the iPhone.").foregroundStyle(.orange)
+            }
             if review.notChecked > 0 { LabeledContent("Not checked, because the check stopped", value: "\(review.notChecked)") }
             Button("Choose Other Photos") { understands = false; model.clearReview() }
         }

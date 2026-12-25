@@ -80,6 +80,9 @@ struct HomeView: View {
 
     private var connect: some View {
         Card(icon: "externaldrive.badge.plus", title: "Plug in your drive") {
+            if let problem = model.reviewError {
+                Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
             Text(DriveAccess.hasPickedBefore
                  ? "It is recognised automatically when iOS allows it. If nothing happens within a few seconds, choose the drive again."
                  : "Connect it to the USB-C port, then choose the drive or a folder on it. The app makes its own Photo Backup folder there and leaves everything else alone.")

@@ -493,6 +493,7 @@ public final class BackupEngine: Sendable {
         let meter = Meter(phase: .checking,
                           sizes: candidates.map { drive.record(for: $0.id)?.bytes ?? 0 }, interval: progressInterval, report: progress)
 
+        var stalls = 0
         for (position, asset) in candidates.enumerated() {
             meter.begin(position)
             let verdict: KeepReason?
@@ -502,7 +503,17 @@ public final class BackupEngine: Sendable {
             } catch is CancellationError {
                 review.notChecked = candidates.count - position
                 break
+            } catch SourceError.stalled {
+                stalls += 1
+                review.kept[.unreadable, default: 0] += 1
+                meter.finish(position)
+                if stalls < Self.maxStallsInARow { continue }
+                review.notChecked = candidates.count - position - 1
+                review.photosNotResponding = true
+                break
             }
+            // Favourites and items without a copy say nothing about whether Photos answers.
+            if ![.favorite, .protectedByPhotos, .notBackedUp].contains(verdict) { stalls = 0 }
             if let reason = verdict {
                 review.kept[reason, default: 0] += 1
                 if [.damagedOnDrive, .missingFromDrive, .changedSinceBackup].contains(reason),
@@ -566,7 +577,9 @@ public final class BackupEngine: Sendable {
                 if resource.role == .original || resource.role == .edited, let known = resource.knownBytes, known != digest.bytes {
                     sizesAgree = false
                 }
-            } catch let error as CancellationError { throw error } catch SourceError.notOnPhone {
+            } catch let error as CancellationError { throw error } catch SourceError.stalled {
+                throw SourceError.stalled
+            } catch SourceError.notOnPhone {
                 return .onlyInICloud
             } catch { return .unreadable }
         }
@@ -625,6 +638,8 @@ public struct DeletionReview: Sendable {
     public var kept: [KeepReason: Int] = [:]
     /// Not reached because the check was stopped.
     public var notChecked = 0
+    /// The check ended early because Photos delivered nothing for many items in a row.
+    public var photosNotResponding = false
     public var readyBytes: Int64 { ready.reduce(0) { $0 + $1.bytes } }
 }
 

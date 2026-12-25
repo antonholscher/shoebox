@@ -55,6 +55,14 @@ final class AppModel {
     private var mark: PhotoLibrary.Mark?
     private let listings = ListingCache()
     private var reportDrive: UUID?
+
+    /// The latest question to iOS about deleting, in case its answer comes after the app gave up.
+    private struct OpenQuestion {
+        var total: Int
+        var left: [DeletionReview.Item] = []
+        var isAnswered = false
+    }
+    private var openQuestion: OpenQuestion?
     private var wantsReview = false
 
     private let library = PhotoLibrary()
@@ -107,7 +115,11 @@ final class AppModel {
             if mayHaveChanged {
                 mayHaveChanged = false
                 let mark = mark
-                if await Task.detached(operation: { mark?.hasChanges() ?? true }).value { needsRescan = true }
+                let free = plan?.freeBytes
+                // Files may also have been added to or removed from the drive.
+                if await Task.detached(operation: {
+                    (mark?.hasChanges() ?? true) || (try? backup.volume.freeBytes()) != free
+                }).value { needsRescan = true }
             }
             if needsRescan, review == nil, !isBusy { await scanIfPossible() }
         } else {
@@ -151,7 +163,7 @@ final class AppModel {
 
     private func use(_ new: ConnectedDrive) {
         drive = new
-        plan = nil; review = nil; scanError = nil
+        plan = nil; review = nil; scanError = nil; reviewError = nil
         if reportDrive != new.backup.id { report = nil }
         Diagnostics.log("drive connected")
     }
@@ -211,12 +223,15 @@ final class AppModel {
         activity = .idle
         UIApplication.shared.isIdleTimerDisabled = false
         if startWhenReady, plan != nil {
-            // iOS only grants background time to an app that is on screen.
-            await waitUntilActive()
-            guard startWhenReady, !isBusy, let plan else { return }
-            startWhenReady = false
-            let verdict = plan.verdict(for: .everything)
-            if !plan.new.isEmpty, verdict == .fits || verdict == .unknown { backUp(.everything) }
+            // iOS only grants background time to an app that is on screen. A task of its own, because the
+            // one running this may have been cancelled.
+            Task {
+                await waitUntilActive()
+                guard startWhenReady, !isBusy, let plan else { return }
+                startWhenReady = false
+                let verdict = plan.verdict(for: .everything)
+                if !plan.new.isEmpty, verdict == .fits || verdict == .unknown { backUp(.everything) }
+            }
         }
     }
 
@@ -268,11 +283,10 @@ final class AppModel {
     /// Asks iOS to let the current work go on when the user leaves the app.
     private func startLease(_ title: String, stop: StopSignal) -> BackgroundLease {
         background = .waiting
-        pausedInBackground = false
         let lease = BackgroundLease(title: title, onChange: { [weak self] in self?.background = $0 }, onExpire: { [weak self] in
             // With the app in front, the work simply carries on.
             guard UIApplication.shared.applicationState != .active else { return false }
-            self?.pausedInBackground = true
+            if case .backingUp = self?.activity { self?.pausedInBackground = true }
             stop.stop()
             return true
         })
@@ -303,6 +317,8 @@ final class AppModel {
         wantsReview = false
         guard !isBusy else { return }
         review = nil
+        // After an unplugged cable the home screen still has to show it.
+        if drive != nil { reviewError = nil }
     }
 
     func reviewDeletion(years: Set<Int>?) async {
@@ -328,7 +344,7 @@ final class AppModel {
                 return try await engine.reviewDeletion(years: years, stop: stop, progress: report)
             }.value
             if wantsReview { review = found }
-            lease.finish(success: found.notChecked == 0)
+            lease.finish(success: found.notChecked == 0 && !found.photosNotResponding)
             Diagnostics.log("review: \(found.ready.count) ready, \(found.notChecked) not reached, kept \(found.kept.map { "\($0.key.rawValue)=\($0.value)" }.sorted())")
         } catch is CancellationError {
         } catch {
@@ -372,13 +388,14 @@ final class AppModel {
                 result.message = "The drive was disconnected, so the rest was kept on your iPhone."
                 break
             }
-            guard !safe.isEmpty, !stop.isStopped else { continue }
+            if stop.isStopped { result.message = "The rest was kept on your iPhone."; break }
+            guard !safe.isEmpty else { continue }
             let ids = safe.map(\.summary.id)
             wentToBackground = false
             let began = Date()
-            let asked = safe
+            openQuestion = OpenQuestion(total: items.count)
             let outcome = await PhotoLibrary.delete(ids, onLate: { [weak self] outcome in
-                Task { await self?.lateAnswer(outcome, about: asked) }
+                Task { await self?.lateAnswer(outcome) }
             })
             // Trust what is left in the library, not only the answer.
             let left = await PhotoLibrary.remaining(of: ids)
@@ -394,8 +411,11 @@ final class AppModel {
                 result.message = wentToBackground
                     ? "iOS closed the question because the app left the screen. The rest was kept."
                     : "The rest was kept on your iPhone."
+            case .noResponse where openQuestion?.isAnswered == true:
+                result.message = "The rest was kept on your iPhone."
             case .noResponse:
                 deletionBlocked = true
+                openQuestion?.left = safe.filter { left.contains($0.summary.id) }
                 result.isOpen = true
                 result.message = "If iOS is still asking whether to delete, answer it. Otherwise close the app completely, "
                     + "open it again and retry. Your photos are safe on the drive."
@@ -418,9 +438,12 @@ final class AppModel {
     func dismissReport() { report = nil }
 
     /// iOS answered after the app had given up waiting, so correct what was said then.
-    private func lateAnswer(_ outcome: PhotoLibrary.DeletionOutcome, about items: [DeletionReview.Item]) async {
-        let left = await PhotoLibrary.remaining(of: items.map(\.summary.id))
-        let gone = items.filter { !left.contains($0.summary.id) }
+    private func lateAnswer(_ outcome: PhotoLibrary.DeletionOutcome) async {
+        openQuestion?.isAnswered = true
+        guard let question = openQuestion else { return }
+        // Only those that were still there when the app gave up; the others have been counted.
+        let left = await PhotoLibrary.remaining(of: question.left.map(\.summary.id))
+        let gone = question.left.filter { !left.contains($0.summary.id) }
         Diagnostics.log("late answer: \(outcome), gone=\(gone.count)")
         deletionBlocked = false
         needsRescan = true
@@ -428,7 +451,7 @@ final class AppModel {
         result.isOpen = false
         result.removed += gone.count
         result.bytes += gone.reduce(0) { $0 + $1.bytes }
-        result.message = gone.isEmpty ? "The rest was kept on your iPhone." : nil
+        result.message = result.removed < question.total ? "The rest was kept on your iPhone." : nil
         deletion = result
     }
 

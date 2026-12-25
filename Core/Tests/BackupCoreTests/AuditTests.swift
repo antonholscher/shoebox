@@ -97,6 +97,18 @@ import Testing
         #expect(report.stop == .photosNotResponding && report.failures.count == 10 && report.remaining == 12)
     }
 
+    @Test func photosHangingEndsTheCheck() async throws {
+        let b = try Bench()
+        for i in 10...30 { b.library.add("p\(i)", "2020-01-\(i)", name: "P\(i).HEIC") }
+        b.library.add("f", "2020-01-31", name: "F.HEIC", favorite: true)
+        let drive = try b.open()
+        try await b.backUp(drive)
+        for i in 10...30 { b.library["p\(i)"]!.error = .stalled }
+        let review = try await b.engine(drive).reviewDeletion()
+        #expect(review.photosNotResponding && review.ready.isEmpty && review.kept[.unreadable] == 10)
+        #expect(review.notChecked + review.kept.values.reduce(0, +) == 22)
+    }
+
     @Test func iCloudOnlyItemsDoNotTouchTheDrive() async throws {
         let b = try Bench()
         b.library.add("a", "2025-08-20")
