@@ -1,0 +1,15 @@
+# Tests on a real iPhone
+
+These settle what no simulator can. Use a drive without anything important on it. After each test, open **Diagnostics** (stethoscope) and share the log. It has no photos, file names or places.
+
+**Do tests 1 to 5 before removing any photos.**
+
+1. **First backup.** Plug in, choose the drive, then **Choose Years** and pick a small year. Look at the files on a computer.
+2. **Drive speed.** Diagnostics > Test Drive Speed.
+3. **Replug.** Unplug and plug in again with the app open. Repeat after closing the app fully, and after restarting the phone. Did it find the drive by itself, or did you have to choose it?
+4. **Other apps.** Start a backup of at least 10 GB, use other apps for 15 minutes, and return. Did it continue?
+5. **Pull the cable** in the middle of a backup, plug in, and back up again. It should continue where it stopped, with no duplicates.
+6. **Locked phone.** Start a large backup, lock the phone for 20 minutes, and return.
+7. **Removal, small.** Make 5 test photos and mark one as a favourite. Back up, then remove that year. The favourite must stay. Find the others in Recently Deleted and restore one.
+8. **Removal, large.** Only after everything above works and you have a second copy. Note how long it takes for 100, 1,000 and 2,000 photos, and how long **Delete All** takes in Photos.
+9. **Shortcut to Recently Deleted.** Diagnostics > Try Opening Recently Deleted. Did Photos open the right album?

@@ -57,7 +57,7 @@ final class BackupFlowTests: XCTestCase {
         let alert = springboard.alerts.firstMatch
         XCTAssertTrue(alert.waitForExistence(timeout: 60), "no question from iOS")
         for title in titles {
-            let button = alert.buttons[title]
+            let button = alert.buttons[title].firstMatch
             guard button.exists else { continue }
             for _ in 0..<5 {
                 button.tap()

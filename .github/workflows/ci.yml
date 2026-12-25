@@ -53,7 +53,14 @@ jobs:
             -derivedDataPath DerivedData -resultBundlePath Result.xcresult | Tools/annotate.sh
       - name: Collect screenshots
         if: always()
-        run: xcrun xcresulttool export attachments --path Result.xcresult --output-path Screenshots || true
+        run: |
+          xcrun xcresulttool export attachments --path Result.xcresult --output-path Screenshots || exit 0
+          # Small copies in the log, for reviewing without downloading.
+          for f in Screenshots/*.png; do
+            sips -s format jpeg -s formatOptions 50 --resampleWidth 380 "$f" --out small.jpg > /dev/null
+            echo "SHOT $(basename "$f") $(base64 -i small.jpg | tr -d '\n')"
+          done
+          cat Screenshots/manifest.json
       - uses: actions/upload-artifact@v7
         if: always()
         with: { name: screenshots, path: Screenshots, if-no-files-found: ignore, retention-days: 14 }
