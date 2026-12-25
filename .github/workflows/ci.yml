@@ -27,7 +27,7 @@ jobs:
   app:
     name: iPhone app
     runs-on: xcode-27
-    timeout-minutes: 75
+    timeout-minutes: 30
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
@@ -40,12 +40,23 @@ jobs:
           set -o pipefail
           xcodebuild build -project PhotoBackup.xcodeproj -scheme PhotoBackup -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO | Tools/annotate.sh
+
+  # On iOS 26, the oldest version the app supports. GitHub's free Xcode 27 Macs (3 cores, 7 GB)
+  # grind to a halt with an iOS 27 simulator: adding three pictures to it took more than 12 minutes.
+  simulator:
+    name: Simulator test
+    runs-on: macos-26-intel
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install xcodegen && xcodegen generate
       # Separate steps with their own limits: a job that runs out of time leaves no log at all.
       - name: Choose a simulator
         timeout-minutes: 3
         run: |
+          xcodebuild -version; ls /Applications | grep Xcode; sysctl -n hw.ncpu hw.memsize
           xcrun simctl list runtimes
-          # The oldest supported iOS there is: it runs far more lightly on these small machines.
+          # The oldest supported iOS there is.
           id=$(xcrun simctl list devices available -j | python3 -c "
           import json,re,sys
           d=json.load(sys.stdin)['devices']
@@ -59,7 +70,7 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild build-for-testing -project PhotoBackup.xcodeproj -scheme PhotoBackup -destination "id=$SIM" \
-            -derivedDataPath DerivedData | Tools/annotate.sh
+            -derivedDataPath DerivedData 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG IOS_26_SDK' | Tools/annotate.sh
       - name: Start the simulator
         timeout-minutes: 15
         run: |

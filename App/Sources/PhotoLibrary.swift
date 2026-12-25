@@ -12,7 +12,11 @@ struct PhotoLibrary: PhotoSource {
     static let stallLimit = 90
 
     var reportsSizes: Bool {
+        #if IOS_26_SDK
+        false
+        #else
         if #available(iOS 27, *) { true } else { false }
+        #endif
     }
 
     private static func fetchOptions() -> PHFetchOptions {
@@ -94,12 +98,16 @@ struct PhotoLibrary: PhotoSource {
         let type = UTType(resource.uniformTypeIdentifier)
         var name: String?
         var bytes: Int64?
+        #if IOS_26_SDK  // Only the simulator test builds this way; see ci.yml.
+        name = resource.originalFilename
+        #else
         if #available(iOS 27, *) {
             name = resource.filename
             bytes = resource.dataSize.map(Int64.init)
         } else {
             name = resource.originalFilename
         }
+        #endif
         return SourceResource(
             index: index, typeCode: resource.type.rawValue, role: role,
             filename: name?.isEmpty == false ? name : nil, fallbackExtension: type?.preferredFilenameExtension,
