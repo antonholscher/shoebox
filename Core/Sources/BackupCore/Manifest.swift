@@ -188,10 +188,13 @@ public final class BackupDrive: @unchecked Sendable {
 public enum BackupFolder {
     public static let defaultName = "Photo Backup"
 
+    public enum LocateError: Error, Equatable, Sendable { case insideBackup }
+
     /// Returns the picked folder itself if it already is a backup. Otherwise uses "Photo Backup"
     /// inside it, or "Photo Backup 2" and so on when that name belongs to something else.
     public static func locate(in picked: URL) throws -> URL {
         if let found = existing(in: picked) { return found }
+        if isInsideBackup(picked) { throw LocateError.insideBackup }
         // The user picked our folder itself, but its hidden part is gone.
         if isOurName(picked.lastPathComponent), looksLikeOurs(picked) { return picked }
         for number in 1...99 {
@@ -211,10 +214,29 @@ public enum BackupFolder {
     /// A backup that is already there, without creating anything.
     public static func existing(in picked: URL) -> URL? {
         if isBackup(picked) { return picked }
-        return (1...99).lazy
+        let usual = (1...99).lazy
             .map { picked.appendingPathComponent($0 == 1 ? defaultName : "\(defaultName) \($0)", isDirectory: true) }
             .first(where: isBackup)
+        if let usual { return usual }
+        // It may have been renamed on a computer.
+        return ((try? FileManager.default.contentsOfDirectory(atPath: picked.path)) ?? []).lazy
+            .filter { !$0.hasPrefix(".") }.sorted()
+            .map { picked.appendingPathComponent($0, isDirectory: true) }
+            .first(where: isBackup)
     }
+
+    /// One of our year or month folders, where a second backup must not be started.
+    private static func isInsideBackup(_ picked: URL) -> Bool {
+        let parts = Array(picked.standardizedFileURL.pathComponents.suffix(3))
+        if parts.count >= 2, isOurName(parts[parts.count - 2]), isYear(parts[parts.count - 1]) { return true }
+        return parts.count == 3 && isOurName(parts[0]) && isYear(parts[1]) && isMonth(parts[2])
+    }
+
+    private static func isYear(_ name: String) -> Bool {
+        name == CaptureMonth.unknown.folder || (name.count == 4 && name.allSatisfy(\.isNumber))
+    }
+
+    private static func isMonth(_ name: String) -> Bool { name.count == 2 && (1...12).contains(Int(name) ?? 0) }
 
     static func isBackup(_ folder: URL) -> Bool {
         let marker = folder.appendingPathComponent(PrivateFolder.name).appendingPathComponent(PrivateFolder.marker)
@@ -225,11 +247,19 @@ public enum BackupFolder {
         name == defaultName || (name.hasPrefix(defaultName + " ") && Int(name.dropFirst(defaultName.count + 1)) != nil)
     }
 
-    /// A backup whose hidden folder was removed: nothing but year folders, or empty.
+    /// A backup whose hidden folder was removed: nothing but year folders holding month folders, or empty.
     private static func looksLikeOurs(_ folder: URL) -> Bool {
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return false }
-        return names.filter { !$0.hasPrefix(".") }.allSatisfy {
-            $0 == CaptureMonth.unknown.folder || ($0.count == 4 && Int($0) != nil)
+        let manager = FileManager.default
+        guard let names = try? manager.contentsOfDirectory(atPath: folder.path) else { return false }
+        return names.filter { !$0.hasPrefix(".") }.allSatisfy { year in
+            guard isYear(year) else { return false }
+            let path = folder.path + "/" + year
+            // Loose files are ignored: a stray one must not lead to a second full backup.
+            return ((try? manager.contentsOfDirectory(atPath: path)) ?? []).allSatisfy { name in
+                var isDirectory: ObjCBool = false
+                _ = manager.fileExists(atPath: path + "/" + name, isDirectory: &isDirectory)
+                return !isDirectory.boolValue || name.hasPrefix(".") || isMonth(name)
+            }
         }
     }
 }

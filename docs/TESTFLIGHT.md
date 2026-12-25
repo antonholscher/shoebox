@@ -1,5 +1,7 @@
 # Getting builds onto your iPhone
 
+You need a paid Apple Developer Program membership, with any pending agreements accepted by the Account Holder.
+
 GitHub builds the app on its own Macs, signs it and sends it to TestFlight. Set this up once, in the browser. **Never put the key in the code, an issue or a chat.**
 
 ## 1. Register the app with Apple
@@ -11,9 +13,10 @@ GitHub builds the app on its own Macs, signs it and sends it to TestFlight. Set 
 ## 2. Create a key
 
 1. In App Store Connect, open **Users and Access** > **Integrations** > **App Store Connect API** > **Team Keys**.
-2. Tap **+**. Set access to **Admin**. Developers report that lower levels cannot sign apps this way.
-3. Note the **Key ID** and the **Issuer ID**, and download the `.p8` file. It can only be downloaded once.
-4. Find your **Team ID** under [Membership details](https://developer.apple.com/account#MembershipDetailsCard).
+2. The first time, the Account Holder must tap **Request Access** and accept the terms. Apple may take a while to approve it.
+3. Tap **Generate API Key**, or **+** if you already have one. Set access to **Admin**. Developers report that lower levels cannot sign apps this way.
+4. Note the **Key ID** and the **Issuer ID**, and download the `.p8` file. It can only be downloaded once.
+5. Find your **Team ID** under [Membership details](https://developer.apple.com/account#MembershipDetailsCard).
 
 ## 3. Give them to GitHub
 
@@ -29,7 +32,7 @@ GitHub builds the app on its own Macs, signs it and sends it to TestFlight. Set 
 | Variable | `APPLE_TEAM_ID` | Team ID |
 | Variable | `BUNDLE_ID` | The bundle ID from step 1 |
 
-On an iPhone, the `.p8` file may not open. In Files, rename it to end in `.txt`, open it and copy the text. Delete both copies afterwards.
+On an iPhone, the `.p8` file may not open. In Files, open the folder's **…** menu > **View Options** > **Show All Extensions**, rename the file to end in `.txt`, open it and copy the text. Afterwards delete it, then also delete it under **Browse** > **Recently Deleted**.
 
 ## 4. Build and install
 
@@ -38,5 +41,7 @@ On an iPhone, the `.p8` file may not open. In Files, rename it to end in `.txt`,
 3. Install Apple's TestFlight app on the iPhone and accept the invitation. Each build works for 90 days.
 
 If a run is cancelled after about 15 minutes with "not acquired by Runner", GitHub had no free Mac. Nothing is wrong with the app: tap **Re-run jobs**.
+
+If an error mentions a missing or expired agreement, the Account Holder must accept it with Apple first.
 
 If the key ever leaks, revoke it at once under **Team Keys**.

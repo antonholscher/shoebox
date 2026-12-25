@@ -119,7 +119,7 @@ import Testing
         guard case .tooLarge(let missing) = p.verdict(for: .everything) else { Issue.record("should not fit"); return }
         #expect(missing == 77 * gb)
         #expect(p.verdict(for: .years([2024, 2025])) == .fits)
-        #expect(p.countFitting(bytes: p.fittingBytes) == 1 && p.verdict(for: .oldestFitting(bytes: p.fittingBytes)) == .fits)
+        #expect(p.countFitting(bytes: p.fittingBytes) == 2 && p.verdict(for: .oldestFitting(bytes: p.fittingBytes)) == .fits)
         #expect(p.selection(.oldestFitting(bytes: 1)).map(\.month.year) == [2023, 2024, 2025, 0])
     }
 

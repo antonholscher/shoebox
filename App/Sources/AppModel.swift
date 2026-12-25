@@ -23,6 +23,8 @@ final class AppModel {
         var removed = 0
         var bytes: Int64 = 0
         var message: String?
+        /// iOS has not answered; its question may still be open.
+        var isOpen = false
     }
 
     private(set) var photoAccess = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -41,10 +43,18 @@ final class AppModel {
     private(set) var reviewedYears: Set<Int>?
     /// The last run was cut short because the app was in the background without permission to go on.
     private(set) var pausedInBackground = false
+    /// Items whose originals turned out to be only in iCloud, so the plan can explain them.
+    private(set) var onlyInICloud: Set<String> = []
+    /// Why the last check of what can be removed failed.
+    private(set) var reviewError: String?
     var alert: String?
     private var startWhenReady = false
     private var needsRescan = false
-    private var wasAway = false
+    /// Set after an absence, when photos may have been taken or edited.
+    private var mayHaveChanged = false
+    private var mark: PhotoLibrary.Mark?
+    private let listings = ListingCache()
+    private var reportDrive: UUID?
     private var wantsReview = false
 
     private let library = PhotoLibrary()
@@ -60,8 +70,6 @@ final class AppModel {
     // MARK: Getting ready
 
     func becameActive() {
-        // Photos may have been taken or edited in the meantime.
-        if wasAway { needsRescan = true; wasAway = false }
         photoAccess = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         watcher?.cancel()
         watcher = Task { [weak self] in
@@ -76,7 +84,7 @@ final class AppModel {
     func enteredBackground() {
         watcher?.cancel()
         wentToBackground = true
-        wasAway = true
+        mayHaveChanged = true
         if isBusy { Diagnostics.log("left the app while busy, background=\(background)") }
     }
 
@@ -94,9 +102,14 @@ final class AppModel {
             if !connected {
                 Diagnostics.log("drive gone")
                 forgetDrive()
-            } else if needsRescan, review == nil {
-                await scanIfPossible()
+                return
             }
+            if mayHaveChanged {
+                mayHaveChanged = false
+                let mark = mark
+                if await Task.detached(operation: { mark?.hasChanges() ?? true }).value { needsRescan = true }
+            }
+            if needsRescan, review == nil, !isBusy { await scanIfPossible() }
         } else {
             guard TestSupport.isActive || DriveAccess.hasPickedBefore else { return }
             let found = TestSupport.isActive
@@ -139,6 +152,7 @@ final class AppModel {
     private func use(_ new: ConnectedDrive) {
         drive = new
         plan = nil; review = nil; scanError = nil
+        if reportDrive != new.backup.id { report = nil }
         Diagnostics.log("drive connected")
     }
 
@@ -163,8 +177,11 @@ final class AppModel {
         scanError = nil
         needsRescan = false
         stop = StopSignal()
-        let engine = BackupEngine(source: library, drive: drive.backup), stop = stop
+        let engine = BackupEngine(source: library, drive: drive.backup, listings: listings), stop = stop
         let started = Date()
+        // A locked phone would suspend the app before a requested backup could begin.
+        UIApplication.shared.isIdleTimerDisabled = true
+        mark = await Task.detached { PhotoLibrary.Mark() }.value
         do {
             let report: ProgressHandler = { [weak self] progress in
                 Task { @MainActor in
@@ -179,6 +196,7 @@ final class AppModel {
             Diagnostics.log("scan: \(plan.new.count) new, \(plan.alreadyBackedUp.count) known, \(plan.newBytes) bytes, "
                 + "estimate=\(plan.isEstimate), \(Int(Date().timeIntervalSince(started))) s")
         } catch is CancellationError {
+            needsRescan = true
         } catch {
             Diagnostics.log("scan failed: \(Diagnostics.code(error))")
             let backup = drive.backup
@@ -191,7 +209,11 @@ final class AppModel {
             }
         }
         activity = .idle
-        if startWhenReady, let plan {
+        UIApplication.shared.isIdleTimerDisabled = false
+        if startWhenReady, plan != nil {
+            // iOS only grants background time to an app that is on screen.
+            await waitUntilActive()
+            guard startWhenReady, !isBusy, let plan else { return }
             startWhenReady = false
             let verdict = plan.verdict(for: .everything)
             if !plan.new.isEmpty, verdict == .fits || verdict == .unknown { backUp(.everything) }
@@ -205,6 +227,7 @@ final class AppModel {
         let assets = plan.selection(scope)
         guard !assets.isEmpty else { return }
         report = nil; review = nil; deletion = nil
+        reportDrive = drive.backup.id
         startWhenReady = false
         pausedInBackground = false
         let limit = if case .oldestFitting(let bytes) = scope { bytes } else { Int64.max }
@@ -213,15 +236,7 @@ final class AppModel {
         stop = StopSignal()
         let stop = stop
         UIApplication.shared.isIdleTimerDisabled = true
-        let lease = BackgroundLease(title: "Copying photos to \(drive.name)",
-                                    onChange: { [weak self] in self?.background = $0 }, onExpire: { [weak self] in
-                                        // With the app in front, the copy simply carries on.
-                                        guard UIApplication.shared.applicationState != .active else { return }
-                                        self?.pausedInBackground = true
-                                        stop.stop()
-                                    })
-        self.lease = lease
-        background = lease.status
+        let lease = startLease("Copying photos to \(drive.name)", stop: stop)
         let engine = BackupEngine(source: library, drive: drive.backup)
         let started = Date()
         Diagnostics.log("backup started: \(assets.count) items")
@@ -244,15 +259,32 @@ final class AppModel {
             self.lease = nil
             UIApplication.shared.isIdleTimerDisabled = false
             report = result
+            onlyInICloud.formUnion(result.notOnPhone)
             activity = .idle
             if result.stop == .driveDisconnected { forgetDrive() } else { await scanIfPossible() }
         }
     }
 
+    /// Asks iOS to let the current work go on when the user leaves the app.
+    private func startLease(_ title: String, stop: StopSignal) -> BackgroundLease {
+        background = .waiting
+        pausedInBackground = false
+        let lease = BackgroundLease(title: title, onChange: { [weak self] in self?.background = $0 }, onExpire: { [weak self] in
+            // With the app in front, the work simply carries on.
+            guard UIApplication.shared.applicationState != .active else { return false }
+            self?.pausedInBackground = true
+            stop.stop()
+            return true
+        })
+        self.lease = lease
+        background = lease.status
+        return lease
+    }
+
     private func show(_ progress: BackupProgress) {
         guard case .backingUp(let shown) = activity, progress.fraction >= shown.fraction else { return }
         activity = .backingUp(progress)
-        lease?.update(fraction: progress.fraction, subtitle: "\(progress.done) of \(progress.total)")
+        lease?.update(fraction: progress.fraction, moved: progress.bytesMoved, subtitle: "\(progress.done) of \(progress.total)")
         if Date().timeIntervalSince(lastHeartbeat) > 30 {
             lastHeartbeat = Date()
             Diagnostics.log("running: \(progress.done)/\(progress.total) moved=\(progress.bytesMoved / 1_000_000) MB "
@@ -275,17 +307,20 @@ final class AppModel {
 
     func reviewDeletion(years: Set<Int>?) async {
         guard !isBusy, let drive else { return }
-        review = nil; deletion = nil
+        review = nil; deletion = nil; reviewError = nil
         wantsReview = true
         reviewedYears = years
         activity = .checking(nil)
         stop = StopSignal()
         let engine = BackupEngine(source: library, drive: drive.backup), stop = stop
+        let lease = startLease("Checking the copies on \(drive.name)", stop: stop)
         UIApplication.shared.isIdleTimerDisabled = true
         do {
             let report: ProgressHandler = { [weak self] progress in
                 Task { @MainActor in
-                    if case .checking = self?.activity { self?.activity = .checking(progress) }
+                    guard let self, case .checking = activity else { return }
+                    activity = .checking(progress)
+                    self.lease?.update(fraction: progress.fraction, moved: progress.bytesMoved, subtitle: "\(progress.done) of \(progress.total)")
                 }
             }
             let found = try await Task.detached {
@@ -293,12 +328,15 @@ final class AppModel {
                 return try await engine.reviewDeletion(years: years, stop: stop, progress: report)
             }.value
             if wantsReview { review = found }
-            Diagnostics.log("review: \(found.ready.count) ready, kept \(found.kept.map { "\($0.key.rawValue)=\($0.value)" }.sorted())")
+            lease.finish(success: found.notChecked == 0)
+            Diagnostics.log("review: \(found.ready.count) ready, \(found.notChecked) not reached, kept \(found.kept.map { "\($0.key.rawValue)=\($0.value)" }.sorted())")
         } catch is CancellationError {
         } catch {
             Diagnostics.log("review failed: \(Diagnostics.code(error))")
-            alert = "The drive could not be read, so nothing was removed. Plug it in again and retry."
+            reviewError = "The drive could not be read completely, so nothing was removed. Plug it in again and retry."
         }
+        lease.finish(success: false)
+        self.lease = nil
         UIApplication.shared.isIdleTimerDisabled = false
         activity = .idle
         // The check may have found copies that must be saved again.
@@ -309,10 +347,13 @@ final class AppModel {
         guard !isBusy, !deletionBlocked, let drive, let items = review?.ready, !items.isEmpty else { return }
         let engine = BackupEngine(source: library, drive: drive.backup)
         var result = DeletionResult()
+        stop = StopSignal()
+        let stop = stop
         activity = .deleting(done: 0, total: items.count)
         UIApplication.shared.isIdleTimerDisabled = true
 
         for start in stride(from: 0, to: items.count, by: Self.deletionBatch) {
+            if stop.isStopped { result.message = "The rest was kept on your iPhone."; break }
             // Bursts can straddle a batch edge; the check then keeps them, and a later review offers them.
             let batch = Array(items[start..<min(start + Self.deletionBatch, items.count)])
             var safe: [DeletionReview.Item]
@@ -331,11 +372,14 @@ final class AppModel {
                 result.message = "The drive was disconnected, so the rest was kept on your iPhone."
                 break
             }
-            guard !safe.isEmpty else { continue }
+            guard !safe.isEmpty, !stop.isStopped else { continue }
             let ids = safe.map(\.summary.id)
             wentToBackground = false
             let began = Date()
-            let outcome = await PhotoLibrary.delete(ids)
+            let asked = safe
+            let outcome = await PhotoLibrary.delete(ids, onLate: { [weak self] outcome in
+                Task { await self?.lateAnswer(outcome, about: asked) }
+            })
             // Trust what is left in the library, not only the answer.
             let left = await PhotoLibrary.remaining(of: ids)
             let gone = safe.filter { !left.contains($0.summary.id) }
@@ -352,8 +396,9 @@ final class AppModel {
                     : "The rest was kept on your iPhone."
             case .noResponse:
                 deletionBlocked = true
-                result.message = "iOS did not respond. Close the app completely, open it again and retry. "
-                    + "Your photos are safe on the drive."
+                result.isOpen = true
+                result.message = "If iOS is still asking whether to delete, answer it. Otherwise close the app completely, "
+                    + "open it again and retry. Your photos are safe on the drive."
             case .failed(let code):
                 result.message = "iOS could not remove some photos (\(code)). Try again, or one year at a time."
             }
@@ -370,6 +415,22 @@ final class AppModel {
     }
 
     func dismissDeletion() { deletion = nil }
+    func dismissReport() { report = nil }
+
+    /// iOS answered after the app had given up waiting, so correct what was said then.
+    private func lateAnswer(_ outcome: PhotoLibrary.DeletionOutcome, about items: [DeletionReview.Item]) async {
+        let left = await PhotoLibrary.remaining(of: items.map(\.summary.id))
+        let gone = items.filter { !left.contains($0.summary.id) }
+        Diagnostics.log("late answer: \(outcome), gone=\(gone.count)")
+        deletionBlocked = false
+        needsRescan = true
+        guard var result = deletion, result.isOpen else { return }
+        result.isOpen = false
+        result.removed += gone.count
+        result.bytes += gone.reduce(0) { $0 + $1.bytes }
+        result.message = gone.isEmpty ? "The rest was kept on your iPhone." : nil
+        deletion = result
+    }
 
     private func waitUntilActive() async {
         while UIApplication.shared.applicationState != .active { try? await Task.sleep(for: .milliseconds(300)) }

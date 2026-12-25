@@ -31,10 +31,10 @@ public struct BackupProgress: Hashable, Sendable {
 public typealias ProgressHandler = @Sendable (BackupProgress) -> Void
 
 public struct BackupReport: Hashable, Sendable {
-    public enum Stop: Hashable, Sendable { case driveFull, driveDisconnected, driveTrouble, stoppedByUser, reachedLimit }
+    public enum Stop: Hashable, Sendable { case driveFull, driveDisconnected, driveTrouble, stoppedByUser, reachedLimit, photosNotResponding }
     public struct Failure: Hashable, Sendable {
         public var asset: String
-        public var name: String?
+        public var date: Date?
         public var reason: String
     }
 
@@ -48,7 +48,7 @@ public struct BackupReport: Hashable, Sendable {
     public var failures: [Failure] = []
     /// Copied, but Photos is missing part of the item, such as the video of a Live Photo.
     public var incomplete = 0
-    /// Not reached because the run stopped early.
+    /// Not reached because the run stopped early, or passed over because they did not fit.
     public var remaining = 0
     /// nil when the run went all the way through.
     public var stop: Stop?
@@ -61,13 +61,18 @@ public final class BackupEngine: Sendable {
     private let drive: BackupDrive
     private let calendar: Calendar
     private let progressInterval: Double
+    private let listings: ListingCache
     private var volume: any BackupVolume { drive.volume }
 
     static let checkpointEvery = 50
     static let checkpointBytes: Int64 = 1_000_000_000
     static let maxTroubleInARow = 5
+    /// Each takes a minute and a half, so this gives up after about 15 minutes.
+    static let maxStallsInARow = 10
 
-    public init(source: any PhotoSource, drive: BackupDrive, timeZone: TimeZone = .current, progressInterval: Double = 0.2) {
+    public init(source: any PhotoSource, drive: BackupDrive, timeZone: TimeZone = .current, progressInterval: Double = 0.2,
+                listings: ListingCache = ListingCache()) {
+        self.listings = listings
         self.progressInterval = progressInterval
         self.source = source
         self.drive = drive
@@ -121,14 +126,14 @@ public final class BackupEngine: Sendable {
         guard record.needsCopy != true, record.matches(asset), try index.hasAllFiles(of: record) else { return false }
         if record.isComplete, record.isUntouched(asset) { return true }
         // Something about the item moved, or part of it was missing last time, so look closer.
-        guard let files = try? await source.files(of: asset.id) else { return true }
+        guard let files = try? await listings.files(of: asset, from: source) else { return true }
         return record.hasSameParts(as: files) && record.isComplete == (files.problem == nil)
     }
 
     private func newBytes(
         of asset: AssetSummary, month: CaptureMonth, block: Int64, mustCopy: Bool, index: inout FolderIndex
     ) async throws -> (bytes: Int64, isEstimate: Bool) {
-        guard source.reportsSizes, let files = try? await source.files(of: asset.id), !files.resources.isEmpty,
+        guard source.reportsSizes, let files = try? await listings.files(of: asset, from: source), !files.resources.isEmpty,
               files.resources.allSatisfy({ $0.knownBytes != nil })
         else { return (asset.roughBytes + 2 * block, true) }
         let entries = try index.entries(month.folder)
@@ -143,7 +148,8 @@ public final class BackupEngine: Sendable {
 
     // MARK: Copying
 
-    /// `limit` stops the run before more than that many bytes are written.
+    /// Items that would take the run past `limit` bytes are passed over, so one large video does not keep
+    /// smaller photos from being saved.
     public func run(
         _ assets: [PlannedAsset], limit: Int64 = .max, stop: StopSignal = StopSignal(), progress: @escaping ProgressHandler = { _ in }
     ) async -> BackupReport {
@@ -152,15 +158,15 @@ public final class BackupEngine: Sendable {
         var index = FolderIndex(volume: volume)
         let block = volume.blockBytes
         var spaceUsed: Int64 = 0
-        var trouble = 0, sinceCheckpoint = 0, bytesSinceCheckpoint: Int64 = 0
+        var trouble = 0, stalls = 0, tooBig = 0, folders = Set<String>(), sinceCheckpoint = 0, bytesSinceCheckpoint: Int64 = 0
         let meter = Meter(phase: .copying, sizes: assets.map(\.bytes), interval: progressInterval, report: progress)
 
         loop: for (position, asset) in assets.enumerated() {
             meter.begin(position)
             if asset.bytes > limit - spaceUsed {
-                report.stop = .reachedLimit
-                report.remaining = assets.count - position
-                break
+                tooBig += 1
+                meter.finish(position)
+                continue
             }
             do {
                 try stop.check()
@@ -168,7 +174,8 @@ public final class BackupEngine: Sendable {
                 let (written, isComplete) = try await backUp(asset, index: &index, flush: flush, stop: stop, meter: meter) {
                     spaceUsed += ($0 + block - 1) / block * block
                 }
-                trouble = 0
+                trouble = 0; stalls = 0
+                folders.formUnion(drive.record(for: asset.summary.id)?.files.map(\.path.folder) ?? [])
                 if !isComplete { report.incomplete += 1 }
                 if let written {
                     report.copied += 1
@@ -180,6 +187,7 @@ public final class BackupEngine: Sendable {
                 sinceCheckpoint += 1
                 if flush { sinceCheckpoint = 0; bytesSinceCheckpoint = 0 }
             } catch SourceError.notOnPhone {
+                stalls = 0
                 report.notOnPhone.append(asset.summary.id)
             } catch is CancellationError {
                 report.stop = .stoppedByUser
@@ -191,18 +199,20 @@ public final class BackupEngine: Sendable {
                 } else {
                     // The folder may have changed under us, so look again next time.
                     index = FolderIndex(volume: volume)
-                    report.failures.append(.init(asset: asset.summary.id, name: nil, reason: Self.explain(error)))
+                    report.failures.append(.init(asset: asset.summary.id, date: asset.summary.captureDate, reason: Self.explain(error)))
                     // These concern single files; the drive itself is fine.
                     if ![.fileTooLarge, .notAFolder, .nameTaken].contains(error) { trouble += 1 }
                     if trouble >= Self.maxTroubleInARow { report.stop = .driveTrouble }
                 }
-            } catch let error as CopyMismatch {
-                report.failures.append(.init(asset: asset.summary.id, name: error.name,
+            } catch is CopyMismatch {
+                report.failures.append(.init(asset: asset.summary.id, date: asset.summary.captureDate,
                                              reason: "The copy on the drive did not match the original."))
                 trouble += 1
                 if trouble >= Self.maxTroubleInARow { report.stop = .driveTrouble }
             } catch {
-                report.failures.append(.init(asset: asset.summary.id, name: nil, reason: Self.explain(error)))
+                report.failures.append(.init(asset: asset.summary.id, date: asset.summary.captureDate, reason: Self.explain(error)))
+                stalls = error as? SourceError == .stalled ? stalls + 1 : 0
+                if stalls >= Self.maxStallsInARow { report.stop = .photosNotResponding }
             }
             if report.stop != nil {
                 report.remaining = assets.count - position
@@ -211,13 +221,36 @@ public final class BackupEngine: Sendable {
             meter.finish(position)
         }
 
-        do { try drive.checkpoint() } catch {
-            if report.stop == nil { report.stop = error as? VolumeError == .full ? .driveFull : .driveDisconnected }
+        report.remaining += tooBig
+        if tooBig > 0, report.stop == nil { report.stop = .reachedLimit }
+
+        do {
+            try saveFolders(folders)
+            try drive.checkpoint()
+        } catch {
+            if report.stop == nil || report.stop == .reachedLimit {
+                report.stop = error as? VolumeError == .full ? .driveFull
+                    : drive.isStillConnected() ? .driveTrouble : .driveDisconnected
+            }
         }
         return report
     }
 
-    private struct CopyMismatch: Error { var name: String }
+    /// Makes sure new file names have reached the drive, not only the files' contents.
+    private func saveFolders(_ folders: Set<String>) throws {
+        var all: Set<String> = [""]
+        for folder in folders {
+            var path = ""
+            for part in folder.split(separator: "/") {
+                path += (path.isEmpty ? "" : "/") + part
+                all.insert(path)
+            }
+        }
+        // The deepest first, so that a name is never saved before what it points to.
+        for folder in all.sorted(by: { $0.count > $1.count }) { try volume.saveFolder(folder) }
+    }
+
+    private struct CopyMismatch: Error {}
 
     /// Returns the bytes written, or nil for them when every file was already on the drive.
     private func backUp(
@@ -269,7 +302,7 @@ public final class BackupEngine: Sendable {
         // 3. Copy, read back, compare, and only then give the file its real name.
         for i in missing {
             let resource = files.resources[i]
-            let (partial, digest) = try await copy(resource, of: asset, name: names[i], stop: stop, meter: meter)
+            let (partial, digest) = try await copy(resource, of: asset, stop: stop, meter: meter)
             var path = try Self.path(folder, FileNaming.numbered(names[i], number))
             var attempt = number
             while true {
@@ -305,7 +338,10 @@ public final class BackupEngine: Sendable {
     ) throws -> [(DrivePath, DriveEntry)] {
         var result: [(DrivePath, DriveEntry)] = []
         for file in old?.files ?? [] where file.typeCode == type {
-            if let entry = try index.entry(at: file.path), entry.isFile { result.append((file.path, entry)) }
+            if let entry = try index.entry(at: file.path), entry.isFile {
+                // The drive may spell accents differently from the list.
+                result.append((DrivePath(file.path.folder + "/" + entry.name) ?? file.path, entry))
+            }
         }
         // A different time zone can move a photo taken near midnight into the neighbouring month.
         var folders = [folder]
@@ -326,34 +362,47 @@ public final class BackupEngine: Sendable {
     }
 
     private func copy(
-        _ resource: SourceResource, of asset: AssetSummary, name: String, stop: StopSignal, meter: Meter
+        _ resource: SourceResource, of asset: AssetSummary, stop: StopSignal, meter: Meter
     ) async throws -> (any PartialFile, FileDigest) {
         for attempt in 1...2 {
-            let partial = try volume.makePartial()
+            // Made when the first data arrives: items kept only in iCloud never get that far.
+            let started = Locked<(any PartialFile)?>(nil)
+            let volume = volume
+            let begin: @Sendable () throws -> any PartialFile = {
+                try started.with { file in
+                    if let file { return file }
+                    let new = try volume.makePartial()
+                    file = new
+                    return new
+                }
+            }
             do {
                 let hasher = Locked(StreamHasher())
                 try await source.stream(resource, of: asset.id) { chunk in
                     try stop.check()
-                    try partial.write(chunk)
+                    guard !chunk.isEmpty else { return }
+                    try begin().write(chunk)
                     hasher.with { $0.update(chunk) }
                     meter.moved(Int64(chunk.count))
                 }
                 try stop.check()
-                try partial.finish(date: asset.captureDate)
                 let original = hasher.with { $0.digest() }
+                try Self.refuseEmpty(resource, original)
+                let partial = try begin()
+                try partial.finish(date: asset.captureDate)
                 let copy = try volume.digest(ofPartial: partial) {
                     try stop.check()
                     meter.moved($0)
                 }
                 if copy == original { return (partial, original) }
+                if attempt == 2 { throw CopyMismatch() }
                 partial.discard()
-                if attempt == 2 { throw CopyMismatch(name: name) }
             } catch {
-                partial.discard()
+                started.with { $0 }?.discard()
                 throw error
             }
         }
-        throw CopyMismatch(name: name)
+        throw CopyMismatch()
     }
 
     private func digest(
@@ -365,7 +414,16 @@ public final class BackupEngine: Sendable {
             hasher.with { $0.update(chunk) }
             meter?.moved(Int64(chunk.count))
         }
-        return hasher.with { $0.digest() }
+        let digest = hasher.with { $0.digest() }
+        try Self.refuseEmpty(resource, digest)
+        return digest
+    }
+
+    /// A photo or video without any contents means Photos failed without saying so.
+    private static func refuseEmpty(_ resource: SourceResource, _ digest: FileDigest) throws {
+        if digest.bytes == 0, resource.role == .original || resource.role == .edited {
+            throw SourceError.unreadable("Photos delivered an empty file for this item.")
+        }
     }
 
     /// Like `onDrive`, but a file that cannot be read simply does not count as a copy.
@@ -415,8 +473,9 @@ public final class BackupEngine: Sendable {
 
     /// Finds photos that can be deleted from the phone because a proven copy is on this drive now.
     /// Every copy is read back in full, even if it was just written: some faulty or fake drives accept
-    /// data and only lose it once more has been written.
-    /// Deletes nothing.
+    /// data and only lose it once more has been written. The phone's files are read again too, because
+    /// nothing guarantees that Photos moves a date whenever it replaces a file.
+    /// Stopping early returns what was proven so far. Deletes nothing.
     public func reviewDeletion(
         years: Set<Int>? = nil, stop: StopSignal = StopSignal(), progress: @escaping ProgressHandler = { _ in }
     ) async throws -> DeletionReview {
@@ -435,9 +494,16 @@ public final class BackupEngine: Sendable {
                           sizes: candidates.map { drive.record(for: $0.id)?.bytes ?? 0 }, interval: progressInterval, report: progress)
 
         for (position, asset) in candidates.enumerated() {
-            try stop.check()
             meter.begin(position)
-            if let reason = try await reasonToKeep(asset, stop: stop, meter: meter) {
+            let verdict: KeepReason?
+            do {
+                try stop.check()
+                verdict = try await reasonToKeep(asset, stop: stop, meter: meter)
+            } catch is CancellationError {
+                review.notChecked = candidates.count - position
+                break
+            }
+            if let reason = verdict {
                 review.kept[reason, default: 0] += 1
                 if [.damagedOnDrive, .missingFromDrive, .changedSinceBackup].contains(reason),
                    var record = drive.record(for: asset.id), record.needsCopy != true {
@@ -457,6 +523,7 @@ public final class BackupEngine: Sendable {
             if ready.removeValue(forKey: asset) != nil { review.kept[.partOfKeptBurst, default: 0] += 1 }
         }
         review.ready = order.compactMap { ready[$0] }
+        try saveFolders(Set(review.ready.flatMap { drive.record(for: $0.summary.id)?.files.map(\.path.folder) ?? [] }))
         do { try drive.checkpoint() } catch VolumeError.full {}
         return review
     }
@@ -490,26 +557,28 @@ public final class BackupEngine: Sendable {
         do { files = try await source.files(of: asset.id) } catch { return .unreadable }
         guard files.problem == nil, !files.resources.isEmpty else { return .incomplete }
         guard record.hasSameParts(as: files) else { return .changedSinceBackup }
-        // iOS has a bug where deleting RAW photos can hang and block every later deletion.
-        if files.resources.contains(where: \.isRAW) { return .raw }
 
-        // Photos touched this item since the backup, so prove the contents are still the same.
-        if !record.isUntouched(asset) {
-            var current: [String] = []
-            for resource in files.resources {
-                do {
-                    let digest = try await digest(of: resource, asset: asset.id, stop: stop, meter: meter)
-                    current.append("\(resource.typeCode):\(digest.sha256)")
-                } catch let error as CancellationError { throw error } catch { return .unreadable }
-            }
-            guard current.sorted() == record.files.map({ "\($0.typeCode):\($0.sha256)" }).sorted()
-            else { return .changedSinceBackup }
+        var current: [String] = [], sizesAgree = true
+        for resource in files.resources {
+            do {
+                let digest = try await digest(of: resource, asset: asset.id, stop: stop, meter: meter)
+                current.append("\(resource.typeCode):\(digest.sha256)")
+                if resource.role == .original || resource.role == .edited, let known = resource.knownBytes, known != digest.bytes {
+                    sizesAgree = false
+                }
+            } catch let error as CancellationError { throw error } catch SourceError.notOnPhone {
+                return .onlyInICloud
+            } catch { return .unreadable }
         }
+        guard current.sorted() == record.files.map({ "\($0.typeCode):\($0.sha256)" }).sorted()
+        else { return .changedSinceBackup }
+        // Photos says the file is larger or smaller than what it delivers, so part of it may be missing.
+        guard sizesAgree else { return .sizeUnclear }
 
         for file in record.files {
-            guard let entry = try volume.entry(at: file.path), entry.isFile, entry.bytes == file.bytes
-            else { return .missingFromDrive }
             do {
+                guard let entry = try volume.entry(at: file.path), entry.isFile, entry.bytes == file.bytes
+                else { return .missingFromDrive }
                 guard try onDrive(file.path, stop: stop, meter: meter) == file.digest else { return .damagedOnDrive }
             } catch VolumeError.io {
                 guard drive.isStillConnected() else { throw VolumeError.disconnected }
@@ -527,7 +596,9 @@ public final class BackupEngine: Sendable {
             updated.longitude = asset.longitude
             do { try drive.save(updated, flush: false) } catch VolumeError.full { return .noRoomForDetails }
         }
-        return nil
+        // iOS has a bug where deleting RAW photos can hang and block every later deletion. This comes last,
+        // so that the user is only told to remove photos whose copies are proven.
+        return files.resources.contains(where: \.isRAW) ? .raw : nil
     }
 
     private static func brokenBursts(all: [AssetSummary], ready: Set<String>) -> Set<String> {
@@ -540,7 +611,7 @@ public final class BackupEngine: Sendable {
 }
 
 public enum KeepReason: String, Hashable, Sendable, CaseIterable {
-    case favorite, notBackedUp, changedSinceBackup, incomplete, unreadable
+    case favorite, notBackedUp, changedSinceBackup, incomplete, unreadable, onlyInICloud, sizeUnclear
     case missingFromDrive, damagedOnDrive, noRoomForDetails, raw, partOfKeptBurst, protectedByPhotos
 }
 
@@ -552,6 +623,8 @@ public struct DeletionReview: Sendable {
 
     public var ready: [Item] = []
     public var kept: [KeepReason: Int] = [:]
+    /// Not reached because the check was stopped.
+    public var notChecked = 0
     public var readyBytes: Int64 { ready.reduce(0) { $0 + $1.bytes } }
 }
 
@@ -616,7 +689,7 @@ final class Meter: Sendable {
         if state.position < weights.count, state.movedInAsset > 0 {
             let share = state.movedInAsset / weights[state.position]
             // Past 90% of the estimate, approach the end without reaching it.
-            inside = weights[state.position] * (share < 0.9 ? share : 1 - 0.1 * exp(-(share - 0.9) * 10))
+            inside = weights[state.position] * (share < 0.9 ? share : 1 - 0.1 / (0.1 + share))
         }
         return BackupProgress(phase: phase, done: state.position, total: weights.count,
                               fraction: min(1, (state.weightBefore + inside) / totalWeight),

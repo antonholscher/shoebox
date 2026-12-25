@@ -1,6 +1,8 @@
 import BackupCore
 import Foundation
 import Photos
+import Synchronization
+import UIKit
 import UniformTypeIdentifiers
 
 /// Reads from and deletes in the phone's photo library.
@@ -10,6 +12,17 @@ import UniformTypeIdentifiers
 struct PhotoLibrary: PhotoSource {
     /// Seconds without any data before a file is given up.
     static let stallLimit = 90
+
+    /// A point in the library's history, to tell whether anything has changed since.
+    struct Mark: @unchecked Sendable {
+        private let token = PHPhotoLibrary.shared().currentChangeToken
+
+        func hasChanges() -> Bool {
+            guard let changes = try? PHPhotoLibrary.shared().fetchPersistentChanges(since: token) else { return true }
+            for _ in changes { return true }
+            return false
+        }
+    }
 
     var reportsSizes: Bool {
         #if IOS_26_SDK
@@ -47,8 +60,10 @@ struct PhotoLibrary: PhotoSource {
         let pixels = Int64(asset.pixelWidth) * Int64(asset.pixelHeight)
         // Generous guesses, used only when iOS does not report sizes: 0.35 bytes per photo pixel and
         // about 0.8 bytes per video pixel per second, which matches 4K60 HEVC at roughly 6.6 MB/s.
+        // Slo-mo holds several times as many frames. ProRes cannot be recognised here.
+        let frames = asset.mediaSubtypes.contains(.videoHighFrameRate) ? 5.0 : 1
         let rough: Int64 = kind == .video
-            ? max(1_000_000, Int64(Double(pixels) * 0.8 * max(1, asset.duration)))
+            ? max(1_000_000, Int64(Double(pixels) * 0.8 * frames * max(1, asset.duration)))
             : max(200_000, pixels * 35 / 100)
         #if IOS_26_SDK
         let adjusted: Date? = nil
@@ -78,6 +93,8 @@ struct PhotoLibrary: PhotoSource {
         return try autoreleasepool { try Self.listFiles(of: assetID) }
     }
 
+    private static let samples = Mutex(0)
+
     private static func listFiles(of assetID: String) throws -> AssetFiles {
         let asset = try asset(assetID)
         let resources = PHAssetResource.assetResources(for: asset)
@@ -89,6 +106,10 @@ struct PhotoLibrary: PhotoSource {
             problem = "Live Photo video missing"
         } else if asset.hasAdjustments, types.isDisjoint(with: [.fullSizePhoto, .fullSizeVideo, .fullSizePairedVideo]) {
             problem = "edited version missing"
+            // Slo-mo may always look like this; the log from a real phone will tell.
+            if samples.withLock({ $0 += 1; return $0 }) <= 5 {
+                Diagnostics.log("edited version missing: subtypes=\(asset.mediaSubtypes.rawValue) files=\(types.map(\.rawValue).sorted())")
+            }
         }
         return AssetFiles(resources: resources.enumerated().map(describe), problem: problem)
     }
@@ -139,25 +160,34 @@ struct PhotoLibrary: PhotoSource {
     }
 
     /// Asks iOS to delete. iOS always shows its own confirmation, once per call.
-    /// Gives up waiting after `limit` seconds of the app running, because iOS has a bug where it never answers.
-    static func delete(_ ids: [String], limit: Int = 600) async -> DeletionOutcome {
+    /// Gives up after ten minutes, because iOS has a bug where it never answers. Time while the app is not
+    /// active hardly counts, because the question is then probably still open. `onLate` gets an answer
+    /// that arrives after giving up.
+    static func delete(_ ids: [String], onLate: @escaping @Sendable (DeletionOutcome) -> Void) async -> DeletionOutcome {
         await withCheckedContinuation { continuation in
             let once = Once(continuation)
             PHPhotoLibrary.shared().performChanges({ @Sendable in
                 PHAssetChangeRequest.deleteAssets(PHAsset.fetchAssets(withLocalIdentifiers: ids, options: fetchOptions()))
             }, completionHandler: { @Sendable success, error in
+                let outcome: DeletionOutcome
                 if success {
-                    once.resume(.deleted)
+                    outcome = .deleted
                 } else if (error as? PHPhotosError)?.code == .userCancelled {
-                    once.resume(.declined)
+                    outcome = .declined
                 } else {
                     let error = error as NSError?
-                    once.resume(.failed("\(error?.domain ?? "Photos") \(error?.code ?? 0)"))
+                    outcome = .failed("\(error?.domain ?? "Photos") \(error?.code ?? 0)")
                 }
+                if !once.resume(outcome) { onLate(outcome) }
             })
             Task.detached {
                 // Short naps, so that time spent suspended does not count.
-                for _ in 0..<limit { try? await Task.sleep(for: .seconds(1)) }
+                var active = 0, total = 0
+                while active < 600, total < 3600 {
+                    try? await Task.sleep(for: .seconds(1))
+                    total += 1
+                    if await MainActor.run(body: { UIApplication.shared.applicationState == .active }) { active += 1 }
+                }
                 once.resume(.noResponse)
             }
         }
@@ -177,12 +207,15 @@ private final class Once<Value: Sendable>: @unchecked Sendable {
     private var continuation: CheckedContinuation<Value, Never>?
     init(_ continuation: CheckedContinuation<Value, Never>) { self.continuation = continuation }
 
-    func resume(_ value: Value) {
+    /// False if there already was an answer.
+    @discardableResult
+    func resume(_ value: Value) -> Bool {
         let waiting = lock.withLock { () -> CheckedContinuation<Value, Never>? in
             defer { continuation = nil }
             return continuation
         }
         waiting?.resume(returning: value)
+        return waiting != nil
     }
 }
 

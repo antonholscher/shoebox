@@ -57,4 +57,6 @@ public protocol BackupVolume: Sendable {
     /// Appends to one of the app's own files in its private folder.
     func appendPrivate(_ data: Data, to name: String, flush: Bool) throws
     func removeLeftoverPartials() throws
+    /// Pushes a folder's list of names out to the drive, where the drive's format supports it.
+    func saveFolder(_ folder: String) throws
 }

@@ -5,7 +5,7 @@ public enum BackupScope: Hashable, Sendable {
     case everything
     /// Year 0 stands for photos without a date.
     case years(Set<Int>)
-    /// The oldest photos first, stopping before more than this many bytes are written.
+    /// From the oldest photo on, passing over items that no longer fit in this many bytes.
     case oldestFitting(bytes: Int64)
 }
 
@@ -56,7 +56,7 @@ public struct BackupPlan: Sendable {
         case .everything: return new
         case .years(let years): return new.filter { years.contains($0.month.year) }
         case .oldestFitting:
-            // All of them: the run itself stops at the limit, because items that turn out to be only
+            // All of them: the run itself keeps to the limit, because items that turn out to be only
             // in iCloud use no space. Undated photos go last.
             return new.filter { !$0.month.isUnknown } + new.filter { $0.month.isUnknown }
         }
@@ -65,7 +65,11 @@ public struct BackupPlan: Sendable {
     /// About how many items a run limited to this many bytes will reach.
     public func countFitting(bytes: Int64) -> Int {
         var left = bytes
-        return selection(.oldestFitting(bytes: bytes)).prefix { left -= $0.bytes; return left >= 0 }.count
+        return selection(.oldestFitting(bytes: bytes)).count { item in
+            guard item.bytes <= left else { return false }
+            left -= item.bytes
+            return true
+        }
     }
 
     public func verdict(for scope: BackupScope) -> FitVerdict {
@@ -88,6 +92,24 @@ public struct BackupPlan: Sendable {
         var usable = freeBytes - Self.reserve(for: freeBytes)
         if isEstimate { usable = usable / 6 * 5 }
         return max(0, usable)
+    }
+}
+
+/// Remembers which files Photos listed for an item, so that looking for new photos again is quick.
+/// Only planning uses it. Copying and checking always ask Photos afresh.
+public final class ListingCache: Sendable {
+    private struct Entry { var modified: Date?; var adjusted: Date?; var files: AssetFiles }
+    private let entries = Locked<[String: Entry]>([:])
+    public init() {}
+
+    func files(of asset: AssetSummary, from source: any PhotoSource) async throws -> AssetFiles {
+        if let known = entries.with({ $0[asset.id] }), known.modified == asset.modificationDate,
+           known.adjusted == asset.adjustmentDate { return known.files }
+        let files = try await source.files(of: asset.id)
+        if files.problem == nil, files.resources.allSatisfy({ $0.knownBytes != nil }) {
+            entries.with { $0[asset.id] = Entry(modified: asset.modificationDate, adjusted: asset.adjustmentDate, files: files) }
+        }
+        return files
     }
 }
 

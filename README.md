@@ -9,7 +9,7 @@ An iPhone app that copies your photos and videos to a USB-C drive, checks every 
 1. Plug in the drive and choose it, or a folder on it. The app makes its own `Photo Backup` folder there.
 2. It compares the phone with the drive and says how much is new and whether it fits. If not, choose years, back up what fits, or use another drive.
 3. Tap **Back Up Now**. Each file is copied, read back, compared by SHA-256, and only then given its name.
-4. Optionally, tap **Review What Can Be Removed**. Every copy is read again first. Favourites always stay. iOS asks for confirmation.
+4. Optionally, tap **Review What Can Be Removed**. Every copy is read again first and compared with the photo on the phone. Favourites always stay. iOS asks for confirmation.
 
 ```
 Photo Backup/
@@ -26,7 +26,7 @@ Photo Backup/
 ## Rules the code enforces
 
 - **Other files are never touched.** `BackupVolume` has no way to overwrite, rename or delete an existing file. The only files it can remove are its own unfinished copies.
-- **A photo can only be removed from the phone** if every file belonging to it was read back from this drive during the current check and is identical. Favourites, RAW photos, incomplete items and broken-up bursts stay.
+- **A photo can only be removed from the phone** if every file belonging to it was read back from this drive during the current check and is identical to what is on the phone now. Favourites, RAW photos, incomplete items, originals that are only in iCloud and broken-up bursts stay.
 - **Losing the hidden list costs time, not data.** Existing files are recognised by name, month and contents.
 - **No internet.** CI fails if networking code appears.
 

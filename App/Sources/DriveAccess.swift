@@ -23,7 +23,7 @@ final class FolderAccess: Sendable {
 }
 
 enum DriveAccessError: LocalizedError {
-    case onThisPhone, onNetwork, noAccess, readOnly, full
+    case onThisPhone, onNetwork, noAccess, readOnly, full, insideBackup, listUnreadable, disconnected
 
     var errorDescription: String? {
         switch self {
@@ -31,6 +31,9 @@ enum DriveAccessError: LocalizedError {
         case .onNetwork: "That folder is on a network server. Choose a folder on a drive plugged into this iPhone."
         case .readOnly: "This drive can only be read. Drives formatted as NTFS cannot be written by iPhone; use exFAT. Some drives also have a write-protection switch."
         case .full: "The drive is completely full."
+        case .insideBackup: "This folder is inside your backup. Choose the Photo Backup folder itself, or the drive."
+        case .listUnreadable: "The app's list on this drive could not be read. The drive may be damaged. Check it on a computer, or use another drive."
+        case .disconnected: "The drive was disconnected. Plug it in again and retry."
         case .noAccess: "iOS did not give access to that folder. Unplug the drive, plug it back in and try again."
         }
     }
@@ -77,7 +80,9 @@ enum DriveAccess {
     private static func connect(_ url: URL, access: FolderAccess) throws -> ConnectedDrive {
         let folder: URL
         if (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly == true { throw DriveAccessError.readOnly }
-        do { folder = try BackupFolder.locate(in: url) } catch let error as CocoaError {
+        do { folder = try BackupFolder.locate(in: url) } catch BackupFolder.LocateError.insideBackup {
+            throw DriveAccessError.insideBackup
+        } catch let error as CocoaError {
             Diagnostics.log("folder not usable: \(Diagnostics.code(error))")
             switch error.code {
             case .fileWriteVolumeReadOnly: throw DriveAccessError.readOnly
@@ -86,7 +91,17 @@ enum DriveAccess {
             }
         }
         let volumeName = (try? url.resourceValues(forKeys: [.volumeLocalizedNameKey]))?.volumeLocalizedName
-        return ConnectedDrive(backup: try BackupDrive(volume: DiskVolume(root: folder)), folder: folder,
+        let backup: BackupDrive
+        do { backup = try BackupDrive(volume: DiskVolume(root: folder)) } catch let error as VolumeError {
+            Diagnostics.log("backup not opened: \(Diagnostics.code(error))")
+            switch error {
+            case .full: throw DriveAccessError.full
+            case .disconnected: throw DriveAccessError.disconnected
+            case .io(EROFS, _), .io(EACCES, _), .io(EPERM, _): throw DriveAccessError.readOnly
+            default: throw DriveAccessError.listUnreadable
+            }
+        }
+        return ConnectedDrive(backup: backup, folder: folder,
                               name: volumeName ?? url.lastPathComponent, access: access)
     }
 

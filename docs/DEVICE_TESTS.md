@@ -13,3 +13,7 @@ These settle what no simulator can. Use a drive without anything important on it
 7. **Removal, small.** Make 5 test photos and mark one as a favourite. Back up, then remove that year. The favourite must stay. Find the others in Recently Deleted and restore one.
 8. **Removal, large.** Only after everything above works and you have a second copy. Note how long it takes for 100, 1,000 and 2,000 photos, and how long **Delete All** takes in Photos.
 9. **Shortcut to Recently Deleted.** Diagnostics > Try Opening Recently Deleted. Did Photos open the right album?
+10. **Slo-mo.** Back up one untouched and one trimmed slo-mo video. Does the backup finish "with gaps"? The log then says why.
+11. **File sizes.** After a check, does the list say "Photos reports another file size"? That would mean iOS's own sizes are not exact, and the check must be relaxed.
+12. **Charging.** Does wireless charging work with the drive plugged in?
+13. **Wording.** Do the steps for emptying Recently Deleted match what Photos shows on this version of iOS?

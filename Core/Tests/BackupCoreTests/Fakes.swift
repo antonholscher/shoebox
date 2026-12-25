@@ -7,6 +7,9 @@ final class FakeLibrary: PhotoSource, @unchecked Sendable {
 
     private let entries = Locked<[String: Entry]>([:])
     var reportsSizes = true
+    /// Added to the sizes the library reports, as if it were wrong about them.
+    var sizeError: Int64 = 0
+    let listings = Locked(0)
     let streams = Locked(0)
     /// Runs before each chunk is delivered; used to stop or break things mid-file.
     var onChunk: (@Sendable () -> Void)?
@@ -32,10 +35,11 @@ final class FakeLibrary: PhotoSource, @unchecked Sendable {
     func assets() async throws -> [AssetSummary] { entries.with { $0.values.map(\.summary) } }
 
     func files(of assetID: String) async throws -> AssetFiles {
+        listings.with { $0 += 1 }
         guard let entry = self[assetID] else { throw SourceError.assetMissing }
         return AssetFiles(resources: entry.files.enumerated().map { i, f in
             SourceResource(index: i, typeCode: f.type, role: f.role, filename: f.name, fallbackExtension: "jpg",
-                           isRAW: f.raw, knownBytes: reportsSizes ? Int64(f.data.count) : nil)
+                           isRAW: f.raw, knownBytes: reportsSizes ? Int64(f.data.count) + sizeError : nil)
         }, problem: entry.problem)
     }
 
@@ -123,6 +127,8 @@ final class FaultyVolume: BackupVolume, @unchecked Sendable {
         }
         try disk.appendPrivate(data, to: name, flush: flush)
     }
+    var savedFolders: [String] = []
+    func saveFolder(_ folder: String) throws { try alive(); savedFolders.append(folder); try disk.saveFolder(folder) }
     func removeLeftoverPartials() throws { try alive(); try disk.removeLeftoverPartials() }
 }
 

@@ -12,10 +12,12 @@ final class BackgroundLease {
     private(set) var status: Status = .waiting { didSet { onChange(status) } }
     private var task: BGContinuedProcessingTask?
     private var outcome: Bool?
+    private var movedBefore: Int64 = 0
     private let onChange: (Status) -> Void
-    private let onExpire: () -> Void
+    /// Returns whether the work is being stopped. If not, it carries on in the app.
+    private let onExpire: () -> Bool
 
-    init(title: String, onChange: @escaping (Status) -> Void, onExpire: @escaping () -> Void) {
+    init(title: String, onChange: @escaping (Status) -> Void, onExpire: @escaping () -> Bool) {
         self.onChange = onChange
         self.onExpire = onExpire
         let id = (Bundle.main.bundleIdentifier ?? "") + ".backup." + UUID().uuidString
@@ -48,28 +50,37 @@ final class BackgroundLease {
         if let outcome { task.setTaskCompleted(success: outcome); return }
         Diagnostics.log("background: granted")
         self.task = task
-        task.progress.totalUnitCount = 1_000_000
+        task.progress.totalUnitCount = Self.units
         task.expirationHandler = { @Sendable [weak self] in
             Task { @MainActor in
                 Diagnostics.log("background: ended by iOS or the user")
                 guard let self else { return }
-                self.task?.setTaskCompleted(success: false)
-                self.task = nil
-                self.outcome = false
                 self.status = .unavailable
-                self.onExpire()
+                if self.onExpire() {
+                    // The work now closes its files and calls finish. iOS allows only a few seconds for that.
+                    try? await Task.sleep(for: .seconds(3))
+                }
+                self.finish(success: false)
             }
         }
         status = .granted
     }
 
-    func update(fraction: Double, subtitle: String) {
+    private static let units: Int64 = 1_000_000_000_000
+
+    /// iOS ends work whose progress stands still, so the count rises whenever data has moved, even when
+    /// the fraction barely does.
+    func update(fraction: Double, moved: Int64, subtitle: String) {
         guard let task else { return }
-        task.progress.completedUnitCount = Int64(min(0.999_999, fraction) * 1_000_000)
+        let before = task.progress.completedUnitCount
+        let now = max(Int64(fraction * Double(Self.units)), moved > movedBefore ? before + 1 : before)
+        task.progress.completedUnitCount = min(now, Self.units - 1)
+        movedBefore = moved
         task.updateTitle(task.title, subtitle: subtitle)
     }
 
     func finish(success: Bool) {
+        guard outcome == nil else { return }
         outcome = success
         if success, let task { task.progress.completedUnitCount = task.progress.totalUnitCount }
         task?.setTaskCompleted(success: success)

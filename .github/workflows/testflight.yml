@@ -55,7 +55,7 @@ jobs:
           PLIST
           xcodebuild archive -project PhotoBackup.xcodeproj -scheme PhotoBackup -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/App.xcarchive" APP_BUNDLE_ID="$BUNDLE_ID" DEVELOPMENT_TEAM="$TEAM_ID" \
-            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" CODE_SIGNING_ALLOWED=NO | Tools/annotate.sh
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" CODE_SIGNING_ALLOWED=NO 2>&1 | Tools/annotate.sh
           # Signing happens only here, for distribution, so no development certificates pile up.
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" -exportPath "$RUNNER_TEMP/export" \
-            -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" | Tools/annotate.sh
+            -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" 2>&1 | Tools/annotate.sh

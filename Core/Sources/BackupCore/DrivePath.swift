@@ -49,11 +49,13 @@ public enum FileNaming {
     }
 
     public static func sanitize(_ raw: String) -> String {
-        let forbidden = Set("<>:\"/\\|?*")
-        var name = String(raw.precomposedStringWithCanonicalMapping.map { character in
-            forbidden.contains(character) || character.unicodeScalars.contains { $0.value < 32 || $0.value == 127 }
-                ? "_" : character
-        })
+        let forbidden = Set("<>:\"/\\|?*".unicodeScalars)
+        // Scalars, not characters: a keycap emoji is one character that starts with a plain "*".
+        var scalars = String.UnicodeScalarView()
+        for scalar in raw.precomposedStringWithCanonicalMapping.unicodeScalars {
+            scalars.append(forbidden.contains(scalar) || scalar.value < 32 || scalar.value == 127 ? "_" : scalar)
+        }
+        var name = String(scalars)
         while let last = name.last, last == "." || last == " " { name.removeLast() }
         while let first = name.first, first == "." || first == " " { name.removeFirst() }
         if name.isEmpty { name = "Untitled" }

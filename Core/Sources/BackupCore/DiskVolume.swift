@@ -238,6 +238,15 @@ public final class DiskVolume: BackupVolume {
         }
     }
 
+    public func saveFolder(_ folder: String) throws {
+        let descriptor = open(folder.isEmpty ? rootPath : rootPath + "/" + folder, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw failure("open a folder") }
+        defer { close(descriptor) }
+        if fsync(descriptor) == 0 { return }
+        // Not every format can do this for a folder, and then there is nothing more to ask for.
+        if ![EINVAL, ENOTSUP, EBADF, EISDIR, EACCES, EPERM].contains(errno) { throw failure("save a folder") }
+    }
+
     // MARK: Helpers
 
     private func full(_ path: DrivePath) -> String { rootPath + "/" + path.text }

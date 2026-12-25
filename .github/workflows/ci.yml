@@ -72,7 +72,7 @@ jobs:
           xcodebuild build-for-testing -project PhotoBackup.xcodeproj -scheme PhotoBackup -destination "id=$SIM" \
             -derivedDataPath DerivedData 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG IOS_26_SDK' | Tools/annotate.sh
       - name: Start the simulator
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
           date; xcrun simctl boot "$SIM"; xcrun simctl bootstatus "$SIM" -b | tail -3
           date; xcrun simctl addmedia "$SIM" UITests/Media/*.jpg

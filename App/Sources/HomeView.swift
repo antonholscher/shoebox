@@ -18,7 +18,7 @@ struct HomeView: View {
                 VStack(spacing: 20) {
                     if !isBackingUp {
                         if let deletion = model.deletion { DeletionCard(result: deletion) }
-                        if let report = model.report { ReportCard(report: report, wasPausedInBackground: model.pausedInBackground) }
+                        if let report = model.report { ReportCard(report: report) }
                     }
                     if !model.hasPhotoAccess {
                         photoAccess
@@ -57,6 +57,10 @@ struct HomeView: View {
         if case .backingUp = model.activity { true } else { false }
     }
 
+    private var isScanning: Bool {
+        if case .scanning = model.activity { true } else { false }
+    }
+
     // MARK: Before a drive is ready
 
     private var photoAccess: some View {
@@ -91,7 +95,7 @@ struct HomeView: View {
                 Text(problem)
                 BigButton("Try Again") { Task { await model.scanIfPossible() } }
             }
-        } else if let plan = model.plan {
+        } else if let plan = model.plan, !isScanning {
             planCard(plan)
             if !plan.alreadyBackedUp.isEmpty {
                 Card(icon: "iphone.gen3", title: "Free up space on iPhone") {
@@ -115,7 +119,7 @@ struct HomeView: View {
         if model.plan != nil {
             Button("Check Again") { Task { await model.scanIfPossible() } }.disabled(model.isBusy)
         }
-        Button("Use Another Drive") { isPicking = true }.disabled(model.isBusy)
+        Button("Use Another Drive") { isPicking = true }.disabled(model.isBusy && !isScanning)
     }
 
     @ViewBuilder private func planCard(_ plan: BackupPlan) -> some View {
@@ -141,7 +145,7 @@ struct HomeView: View {
                     BigButton("Choose Years") { isChoosingYears = true }
                     let count = plan.countFitting(bytes: plan.fittingBytes)
                     if count > 0 {
-                        Button("Back Up What Fits (about \(count), oldest first)") {
+                        Button("Back Up What Fits (about \(count) items)") {
                             model.backUp(.oldestFitting(bytes: plan.fittingBytes))
                         }
                         .buttonStyle(.bordered).controlSize(.large)
@@ -158,6 +162,14 @@ struct HomeView: View {
                     if plan.years.filter({ $0.new > 0 }).count > 1 {
                         Button("Choose Years") { isChoosingYears = true }
                     }
+                }
+                if plan.isEstimate, plan.new.contains(where: { $0.summary.kind == .video }) {
+                    Text("Sizes are estimates. ProRes videos can need much more space.").font(.footnote).foregroundStyle(.secondary)
+                }
+                let away = plan.new.count { model.onlyInICloud.contains($0.summary.id) }
+                if away > 0 {
+                    Text("\(away) of these were only in iCloud last time, so they may not be copied.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 incompleteNote(plan)
             }
@@ -233,9 +245,11 @@ private struct RunningCard: View {
             Text("\(progress.done) of \(progress.total) items").monospacedDigit().foregroundStyle(.secondary)
             switch model.background {
             case .waiting: Text("Keep the app open for a moment.")
-            case .granted: Text("You can use other apps now. For a long backup, connect power and leave this screen open.")
+            case .granted: Text("You can use other apps now. For a long backup, it is safest to leave this screen open.")
             case .unavailable: Text("Keep this screen open. iOS is not letting this backup run in the background.")
             }
+            Text("Keep the drive plugged in. For a long backup, start with a full battery, or charge wirelessly or through a USB-C hub with power.")
+                .font(.footnote).foregroundStyle(.secondary)
             Button("Dim Screen") { isDimmed = true }.buttonStyle(.bordered).controlSize(.large)
             Button("Stop", role: .destructive) { model.stopWork() }
         }
@@ -268,8 +282,8 @@ private struct DimScreen: View {
 }
 
 private struct ReportCard: View {
+    @Environment(AppModel.self) private var model
     let report: BackupReport
-    let wasPausedInBackground: Bool
 
     private var hasGaps: Bool { !report.failures.isEmpty || !report.notOnPhone.isEmpty || report.incomplete > 0 }
 
@@ -281,6 +295,7 @@ private struct ReportCard: View {
         case .driveFull: "The drive is full"
         case .driveDisconnected: "The drive was disconnected"
         case .driveTrouble: "The drive is not working properly"
+        case .photosNotResponding: "Photos stopped responding"
         }
     }
 
@@ -288,24 +303,36 @@ private struct ReportCard: View {
         let good = report.stop == nil && !hasGaps
         Card(icon: good ? "checkmark.seal.fill" : "exclamationmark.circle", title: title, tint: good ? .green : .orange) {
             Text("\(report.copied) copied and verified, \(size(report.copiedBytes)).").accessibilityIdentifier("copied")
-            if wasPausedInBackground { Text("It was ended while the app was in the background. Tap Back Up Now to continue.") }
+            if report.stop == .stoppedByUser, model.pausedInBackground {
+                Text("iOS ended it while the app was in the background. Start the backup again to continue.")
+            }
+            if report.stop == .photosNotResponding { Text("Close the app completely and open it again, or restart the iPhone. Then start the backup again.") }
             if report.recognized > 0 { Text("\(report.recognized) were already on the drive.") }
-            if report.remaining > 0 { Text("\(report.remaining) left. The next backup continues from here.") }
+            if report.remaining > 0 {
+                Text(report.stop == .reachedLimit ? "\(report.remaining) did not fit." : "\(report.remaining) left. The next backup continues from here.")
+            }
             if !report.notOnPhone.isEmpty {
-                Text("\(report.notOnPhone.count) have their originals only in iCloud, so they were not backed up. To include them, choose Download and Keep Originals in Settings > Photos and wait for the download.")
+                Text("\(report.notOnPhone.count) have their originals only in iCloud, so they were not backed up. To include them, open Settings, tap your name, then iCloud > Photos, choose Download and Keep Originals and wait. The iPhone needs room for all of them. If it has too little, download them on a computer instead.")
             }
             if !report.failures.isEmpty {
                 DisclosureGroup("\(report.failures.count) could not be copied") {
                     ForEach(Dictionary(grouping: report.failures, by: \.reason).sorted { $0.value.count > $1.value.count }, id: \.key) {
-                        Text("\($0.value.count): \($0.key)").frame(maxWidth: .infinity, alignment: .leading)
+                        Text("\($0.value.count): \($0.key)\n\(dates($0.value))").frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
             if report.incomplete > 0 { Text("For \(report.incomplete), Photos is missing part of the item. What exists was copied.") }
-            if report.stop != .driveDisconnected { Text("It is safe to unplug the drive now.") }
+            if report.stop != .driveDisconnected, !model.isBusy { Text("It is safe to unplug the drive now.") }
             Text("Photos in a locked Hidden album are not included. iOS hides them from apps.")
                 .font(.footnote).foregroundStyle(.secondary)
+            Button("Done") { model.dismissReport() }
         }
+    }
+
+    /// When the photos were taken, so that they can be found in Photos.
+    private func dates(_ failures: [BackupReport.Failure]) -> String {
+        let shown = failures.prefix(20).map { $0.date?.formatted(date: .abbreviated, time: .shortened) ?? "no date" }
+        return shown.joined(separator: "\n") + (failures.count > 20 ? "\nand \(failures.count - 20) more" : "")
     }
 }
 

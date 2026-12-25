@@ -11,7 +11,7 @@ struct RNG { var s: UInt64
 
 @Suite struct Fuzz {
   static let names = ["IMG_0001.HEIC","img_0001.heic","IMG_0002.JPG","IMG_0001 (2).HEIC","IMG_0001_edited.HEIC"]
-  static func data(_ r: inout RNG) -> Data { r.p(5) ? Data() : Data((0..<(r.p(20) ? 2500 : 4 + r.n(3))).map { _ in UInt8(r.n(3)) }) }
+  static func data(_ r: inout RNG) -> Data { r.p(5) ? Data([7]) : Data((0..<(r.p(20) ? 2500 : 4 + r.n(3))).map { _ in UInt8(r.n(3)) }) }
 
   @Test(arguments: 0..<8) func fuzz(chunk: Int) async throws {
     for seed in (chunk*100)..<(chunk*100+100) { try await one(seed) }

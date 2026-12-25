@@ -31,6 +31,15 @@ final class BackupFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["allBackedUp"].waitForExistence(timeout: 60), app.debugDescription)
         XCTAssertTrue(app.staticTexts["Backup complete"].exists, app.debugDescription)
         snapshot("3-complete")
+        let count = Int(copied.label.prefix { $0.isNumber }) ?? 0
+        XCTAssertGreaterThan(count, 0, copied.label)
+
+        // A second launch must recognise the same drive and every photo on it.
+        app.terminate()
+        app.launchArguments = ["-test-drive"]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["allBackedUp"].waitForExistence(timeout: 120), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["allBackedUp"].label.hasPrefix("\(count) items"), app.staticTexts["allBackedUp"].label)
 
         app.scrollTo(app.buttons["freeSpace"]).tap()
         app.buttons["Check Photos"].tapWhenReady()
@@ -40,17 +49,16 @@ final class BackupFlowTests: XCTestCase {
         app.scrollTo(understand).switches.firstMatch.tap()
         app.scrollTo(app.buttons["remove"]).tap()
         answer(["Delete"])
-        let result = app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'moved to Recently Deleted'")).firstMatch
+        let result = app.staticTexts.containing(NSPredicate(format: "label == %@", "\(count) moved to Recently Deleted")).firstMatch
         XCTAssertTrue(result.waitForExistence(timeout: 60), app.debugDescription)
         snapshot("5-removed")
 
-        // A second launch must recognise the same drive and find nothing to do.
+        // The photos are gone from the phone, but the drive still holds all of them.
         app.terminate()
-        app.launchArguments = ["-test-drive"]
         app.launch()
-        let nothingNew = app.staticTexts.containing(NSPredicate(format: "label IN {'Nothing new to back up', 'Everything is backed up'}")).firstMatch
-        XCTAssertTrue(nothingNew.waitForExistence(timeout: 60), app.debugDescription)
-        snapshot("6-second-launch")
+        XCTAssertTrue(app.staticTexts["Nothing new to back up"].waitForExistence(timeout: 120), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["The backup holds \(count) items in total."].exists, app.debugDescription)
+        snapshot("6-relaunch")
     }
 
     private func answer(_ titles: [String]) {
@@ -60,8 +68,9 @@ final class BackupFlowTests: XCTestCase {
             let button = alert.buttons[title].firstMatch
             guard button.exists else { continue }
             for _ in 0..<5 {
+                guard button.exists else { return }
                 button.tap()
-                if alert.waitForNonExistence(timeout: 3) { return }
+                if alert.waitForNonExistence(timeout: 15) { return }
             }
         }
         XCTFail("could not answer: \(springboard.alerts.firstMatch.debugDescription)")
