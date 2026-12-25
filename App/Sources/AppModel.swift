@@ -165,7 +165,8 @@ final class AppModel {
                 }
             }
             let plan = try await Task.detached {
-                try await withExtendedLifetime(drive) { try await engine.plan(stop: stop, progress: report) }
+                defer { withExtendedLifetime(drive) {} }
+                return try await engine.plan(stop: stop, progress: report)
             }.value
             self.plan = plan
             Diagnostics.log("scan: \(plan.new.count) new, \(plan.alreadyBackedUp.count) known, \(plan.newBytes) bytes, "
@@ -221,10 +222,10 @@ final class AppModel {
 
         Task {
             let result = await Task.detached {
-                await withExtendedLifetime(drive) {
-                    await engine.run(assets, limit: limit, stop: stop) { progress in
-                        Task { @MainActor [weak self] in self?.show(progress) }
-                    }
+                // Holds on to iOS's permission for the drive until the work is done.
+                defer { withExtendedLifetime(drive) {} }
+                return await engine.run(assets, limit: limit, stop: stop) { progress in
+                    Task { @MainActor [weak self] in self?.show(progress) }
                 }
             }.value
             let seconds = max(1, Date().timeIntervalSince(started))
@@ -279,9 +280,8 @@ final class AppModel {
                 }
             }
             let found = try await Task.detached {
-                try await withExtendedLifetime(drive) {
-                    try await engine.reviewDeletion(years: years, stop: stop, progress: report)
-                }
+                defer { withExtendedLifetime(drive) {} }
+                return try await engine.reviewDeletion(years: years, stop: stop, progress: report)
             }.value
             review = found
             Diagnostics.log("review: \(found.ready.count) ready, kept \(found.kept.map { "\($0.key.rawValue)=\($0.value)" }.sorted())")
@@ -311,7 +311,8 @@ final class AppModel {
                 repeat {
                     await waitUntilActive()
                     safe = try await Task.detached {
-                        try await withExtendedLifetime(drive) { try await engine.confirmDeletion(batch) }
+                        defer { withExtendedLifetime(drive) {} }
+                        return try await engine.confirmDeletion(batch)
                     }.value
                 } while UIApplication.shared.applicationState != .active
             } catch {
