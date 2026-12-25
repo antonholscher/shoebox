@@ -43,24 +43,36 @@ jobs:
       - name: Try the app in a simulator
         run: |
           set -o pipefail
+          xcrun simctl list runtimes
+          # The oldest supported iOS there is: it runs far more lightly on these small machines.
           id=$(xcrun simctl list devices available -j | python3 -c "
-          import json,sys
+          import json,re,sys
           d=json.load(sys.stdin)['devices']
-          print(next(x['udid'] for k,v in sorted(d.items(),reverse=True) if 'iOS-27-2' in k for x in v if x['name'].startswith('iPhone 1')))")
+          v=lambda k:tuple(map(int,re.findall(r'\d+',k.split('.')[-1])))
+          ks=sorted((k for k in d if '.iOS-' in k and v(k)>=(26,0) and any(x['name'].startswith('iPhone') for x in d[k])),key=v)
+          x=[x for x in d[ks[0]] if x['name'].startswith('iPhone')][0]
+          print('testing on',ks[0],x['name'],file=sys.stderr); print(x['udid'])")
           xcodebuild build-for-testing -project PhotoBackup.xcodeproj -scheme PhotoBackup -destination "id=$id" \
             -derivedDataPath DerivedData | Tools/annotate.sh
           xcrun simctl boot "$id"; xcrun simctl bootstatus "$id" -b > /dev/null
           xcrun simctl addmedia "$id" UITests/Media/*.jpg
+          # Services that have nothing to do with photos and only slow the test down.
+          for name in amsengagementd amsaccountsd appstored apsd chronod duetexpertd geod healthd itunesstored \
+              mediaanalysisd newsd nsurlsessiond photoanalysisd searchd siriknowledged spotlightknowledged suggestd; do
+            xcrun simctl spawn "$id" launchctl bootout "system/com.apple.$name" 2> /dev/null && echo "stopped $name" || true
+          done
           # A newly started simulator is busy for minutes, and its photo service barely answers until then.
           for i in $(seq 1 24); do
             load=$(sysctl -n vm.loadavg | awk '{print int($2)}'); echo "settling: load $load"
             [ "$i" -gt 4 ] && [ "$load" -lt 5 ] && break
             sleep 15
           done
+          ps -Ao comm | sed 's|.*/||' | sort | uniq -c | sort -rn | head -5
           top -l 2 -o cpu -n 8 -stats command,cpu | tail -9
           # Records what the app is doing, to explain a test that waits too long.
           (while sleep 30; do
              pid=$(pgrep -f 'PhotoBackup.app/PhotoBackup' | head -1) && sample "$pid" 1 -file "$RUNNER_TEMP/sample.txt" > /dev/null 2>&1 \
+               && a=$(pgrep -x assetsd | tail -1) && sample "$a" 1 -file "$RUNNER_TEMP/assetsd.txt" > /dev/null 2>&1; [ -n "$pid" ] \
                && date >> "$RUNNER_TEMP/samples.txt" && grep -A220 'Call graph' "$RUNNER_TEMP/sample.txt" >> "$RUNNER_TEMP/samples.txt"
            done) & sampler=$!
           trap 'kill $sampler; cp "$(xcrun simctl get_app_container "$id" com.example.photobackup data)/Library/Application Support/diagnostics.txt" "$RUNNER_TEMP/" || true' EXIT
@@ -77,6 +89,7 @@ jobs:
           done
           cat Screenshots/manifest.json
           echo "== Diagnostics"; cat "$RUNNER_TEMP/diagnostics.txt"
+          echo "== assetsd"; grep -A150 'Call graph' "$RUNNER_TEMP/assetsd.txt" || true
           echo "== Samples"; tail -900 "$RUNNER_TEMP/samples.txt"
       - uses: actions/upload-artifact@v7
         if: always()
