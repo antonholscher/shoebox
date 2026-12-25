@@ -50,9 +50,14 @@ struct PhotoLibrary: PhotoSource {
         let rough: Int64 = kind == .video
             ? max(1_000_000, Int64(Double(pixels) * 0.8 * max(1, asset.duration)))
             : max(200_000, pixels * 35 / 100)
+        #if IOS_26_SDK
+        let adjusted: Date? = nil
+        #else
+        let adjusted = asset.adjustmentTimestamp
+        #endif
         return AssetSummary(
             id: asset.localIdentifier, captureDate: asset.creationDate, modificationDate: asset.modificationDate,
-            adjustmentDate: asset.adjustmentTimestamp, kind: kind, isFavorite: asset.isFavorite,
+            adjustmentDate: adjusted, kind: kind, isFavorite: asset.isFavorite,
             burstID: asset.burstIdentifier, canDelete: asset.canPerform(.delete), roughBytes: rough,
             latitude: asset.location?.coordinate.latitude, longitude: asset.location?.coordinate.longitude)
     }
