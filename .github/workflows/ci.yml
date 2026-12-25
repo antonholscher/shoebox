@@ -46,7 +46,7 @@ jobs:
   simulator:
     name: Simulator test
     runs-on: macos-26-intel
-    timeout-minutes: 75
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - run: brew install xcodegen && xcodegen generate
@@ -72,15 +72,16 @@ jobs:
           xcodebuild build-for-testing -project PhotoBackup.xcodeproj -scheme PhotoBackup -destination "id=$SIM" \
             -derivedDataPath DerivedData 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG IOS_26_SDK' | Tools/annotate.sh
       - name: Start the simulator
-        timeout-minutes: 25
+        timeout-minutes: 35
         run: |
           date; xcrun simctl boot "$SIM"; xcrun simctl bootstatus "$SIM" -b | tail -3
           date; xcrun simctl addmedia "$SIM" UITests/Media/*.jpg
           date
-          # A newly started simulator is busy for minutes, and its photo service barely answers until then.
-          for i in $(seq 1 24); do
+          # A newly started simulator is busy for minutes, and neither its photo service nor the test
+          # tools answer reliably until then. The load was 35 in a run that passed and 136 in one that lost the app.
+          for i in $(seq 1 72); do
             load=$(sysctl -n vm.loadavg | awk '{print int($2)}'); echo "settling: load $load"
-            [ "$i" -gt 4 ] && [ "$load" -lt 5 ] && break
+            [ "$i" -gt 4 ] && [ "$load" -lt 40 ] && break
             sleep 15
           done
           sysctl vm.swapusage; memory_pressure | tail -1
