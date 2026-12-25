@@ -47,15 +47,24 @@ jobs:
           import json,sys
           d=json.load(sys.stdin)['devices']
           print(next(x['udid'] for k,v in sorted(d.items(),reverse=True) if 'iOS-27-2' in k for x in v if x['name'].startswith('iPhone 1')))")
+          xcodebuild build-for-testing -project PhotoBackup.xcodeproj -scheme PhotoBackup -destination "id=$id" \
+            -derivedDataPath DerivedData | Tools/annotate.sh
           xcrun simctl boot "$id"; xcrun simctl bootstatus "$id" -b > /dev/null
           xcrun simctl addmedia "$id" UITests/Media/*.jpg
+          # A newly started simulator is busy for minutes, and its photo service barely answers until then.
+          for i in $(seq 1 24); do
+            load=$(sysctl -n vm.loadavg | awk '{print int($2)}'); echo "settling: load $load"
+            [ "$i" -gt 4 ] && [ "$load" -lt 5 ] && break
+            sleep 15
+          done
+          top -l 2 -o cpu -n 8 -stats command,cpu | tail -9
           # Records what the app is doing, to explain a test that waits too long.
-          (while sleep 15; do
+          (while sleep 30; do
              pid=$(pgrep -f 'PhotoBackup.app/PhotoBackup' | head -1) && sample "$pid" 1 -file "$RUNNER_TEMP/sample.txt" > /dev/null 2>&1 \
                && date >> "$RUNNER_TEMP/samples.txt" && grep -A220 'Call graph' "$RUNNER_TEMP/sample.txt" >> "$RUNNER_TEMP/samples.txt"
            done) & sampler=$!
           trap 'kill $sampler; cp "$(xcrun simctl get_app_container "$id" com.example.photobackup data)/Library/Application Support/diagnostics.txt" "$RUNNER_TEMP/" || true' EXIT
-          xcodebuild test -project PhotoBackup.xcodeproj -scheme PhotoBackup -destination "id=$id" \
+          xcodebuild test-without-building -collect-test-diagnostics never -project PhotoBackup.xcodeproj -scheme PhotoBackup -destination "id=$id" \
             -derivedDataPath DerivedData -resultBundlePath Result.xcresult | Tools/annotate.sh
       - name: Collect screenshots
         if: always()

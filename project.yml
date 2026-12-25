@@ -52,5 +52,5 @@ targets:
 schemes:
   PhotoBackup:
     build: { targets: { PhotoBackup: all, UITests: [test] } }
-    test: { targets: [UITests] }
+    test: { targets: [UITests], preferredScreenCaptureFormat: screenshots, systemAttachmentLifetime: keepNever }
     archive: { config: Release }
