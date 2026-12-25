@@ -52,7 +52,12 @@ final class BackgroundLease {
         task.expirationHandler = { @Sendable [weak self] in
             Task { @MainActor in
                 Diagnostics.log("background: ended by iOS or the user")
-                self?.onExpire()
+                guard let self else { return }
+                self.task?.setTaskCompleted(success: false)
+                self.task = nil
+                self.outcome = false
+                self.status = .unavailable
+                self.onExpire()
             }
         }
         status = .granted

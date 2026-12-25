@@ -79,14 +79,20 @@ public enum FileNaming {
         return join("\(stem) (\(number))", ext)
     }
 
-    /// Whether `candidate` is `name`, or `name` with a number that was added to avoid a clash.
-    static func isVariant(_ candidate: String, of name: String) -> Bool {
-        let c = split(key(candidate)), n = split(key(name))
-        guard c.ext == n.ext else { return false }
-        if c.stem == n.stem { return true }
-        guard c.stem.hasPrefix(n.stem + " ("), c.stem.hasSuffix(")") else { return false }
-        let digits = c.stem.dropFirst(n.stem.count + 2).dropLast()
-        return !digits.isEmpty && digits.allSatisfy(\.isNumber)
+    /// The key of `name` without a number like " (2)" at the end, and that number.
+    static func base(_ name: String) -> (key: String, number: Int)? {
+        let (stem, ext) = split(key(name))
+        guard stem.hasSuffix(")"), let open = stem.range(of: " (", options: .backwards), open.lowerBound != stem.startIndex,
+              let number = Int(stem[open.upperBound...].dropLast()), number > 1
+        else { return nil }
+        return (join(String(stem[..<open.lowerBound]), ext), number)
+    }
+
+    /// The number that was added to `name` to make `candidate`, or nil if they are unrelated.
+    static func number(of candidate: String, for name: String) -> Int? {
+        if key(candidate) == key(name) { return 1 }
+        guard let found = base(candidate), found.key == key(name) else { return nil }
+        return found.number
     }
 
     /// The wanted file name for each file of an asset, sharing one base name so that the parts of a
@@ -95,7 +101,10 @@ public enum FileNaming {
         let mainName = resources.first { $0.role == .original && $0.filename != nil }?.filename
             ?? resources.first { $0.filename != nil }?.filename
             ?? "Untitled"
-        let stem = split(sanitize(mainName)).stem
+        // Shortened before suffixes are added, so that a suffix is never cut off again.
+        var stem = split(sanitize(mainName)).stem
+        while stem.utf8.count > 150 { stem.removeLast() }
+        while stem.last == " " || stem.last == "." { stem.removeLast() }
 
         var used = Set<String>()
         return resources.map { resource in
@@ -108,10 +117,11 @@ public enum FileNaming {
             case .editData: base = stem + "_editdata"
             case .unrecognized: base = stem + "_extra"
             }
-            var name = sanitize(join(base, ext))
+            ext = split(sanitize("x." + ext)).ext
+            var name = join(base, ext)
             var number = resource.typeCode
             while !used.insert(key(name)).inserted {
-                name = sanitize(join("\(base)_\(number)", ext))
+                name = join("\(base)_\(number)", ext)
                 number += 1
             }
             return name

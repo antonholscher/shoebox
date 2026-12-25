@@ -16,12 +16,15 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
+                    if !isBackingUp {
+                        if let deletion = model.deletion { DeletionCard(result: deletion) }
+                        if let report = model.report { ReportCard(report: report, wasPausedInBackground: model.pausedInBackground) }
+                    }
                     if !model.hasPhotoAccess {
                         photoAccess
                     } else if case .backingUp(let progress) = model.activity {
                         RunningCard(progress: progress, isDimmed: $isDimmed)
                     } else if model.drive == nil {
-                        if let report = model.report { ReportCard(report: report) }
                         connect
                     } else {
                         ready
@@ -44,7 +47,14 @@ struct HomeView: View {
                 Button("OK") {}
             } message: { Text(model.alert ?? "") }
         }
-        .overlay { if isDimmed, model.isBusy { DimScreen(isDimmed: $isDimmed) } }
+        .accessibilityHidden(isDimmed && isBackingUp)
+        .overlay { if isDimmed, isBackingUp { DimScreen(isDimmed: $isDimmed) } }
+        .onChange(of: isBackingUp) { isDimmed = false }
+        .onChange(of: model.drive == nil) { _, gone in if gone { isChoosingYears = false; isFreeingSpace = false } }
+    }
+
+    private var isBackingUp: Bool {
+        if case .backingUp = model.activity { true } else { false }
     }
 
     // MARK: Before a drive is ready
@@ -69,24 +79,27 @@ struct HomeView: View {
             Text(DriveAccess.hasPickedBefore
                  ? "It is recognised automatically when iOS allows it. If nothing happens within a few seconds, choose the drive again."
                  : "Connect it to the USB-C port, then choose the drive or a folder on it. The app makes its own Photo Backup folder there and leaves everything else alone.")
-            BigButton("Choose Drive") { isPicking = true }
+            if model.activity == .opening { ProgressView() } else { BigButton("Choose Drive") { isPicking = true } }
         }
     }
 
     // MARK: Drive ready
 
     @ViewBuilder private var ready: some View {
-        if let report = model.report { ReportCard(report: report) }
-        if let deletion = model.deletion { DeletionCard(result: deletion) }
-
-        if let plan = model.plan {
+        if let problem = model.scanError {
+            Card(icon: "externaldrive.badge.exclamationmark", title: "Problem with the drive", tint: .orange) {
+                Text(problem)
+                BigButton("Try Again") { Task { await model.scanIfPossible() } }
+            }
+        } else if let plan = model.plan {
             planCard(plan)
             if !plan.alreadyBackedUp.isEmpty {
                 Card(icon: "iphone.gen3", title: "Free up space on iPhone") {
                     Text("Remove photos that are safely on the drive. Favourites always stay.")
-                    Button("Review What Can Be Removed") { isFreeingSpace = true }
+                    Button("Review What Can Be Removed") { model.clearReview(); isFreeingSpace = true }
                         .buttonStyle(.bordered).controlSize(.large)
                         .accessibilityIdentifier("freeSpace")
+                        .disabled(model.isBusy)
                 }
             }
         } else {
@@ -99,16 +112,24 @@ struct HomeView: View {
                 }
             }
         }
+        if model.plan != nil {
+            Button("Check Again") { Task { await model.scanIfPossible() } }.disabled(model.isBusy)
+        }
         Button("Use Another Drive") { isPicking = true }.disabled(model.isBusy)
     }
 
     @ViewBuilder private func planCard(_ plan: BackupPlan) -> some View {
         let verdict = plan.verdict(for: .everything)
         let about = plan.isEstimate ? "about " : ""
+        let known = plan.alreadyBackedUp.count
         if plan.new.isEmpty {
-            Card(icon: "checkmark.circle.fill", title: "Everything is backed up", tint: .green) {
-                Text("\(plan.alreadyBackedUp.count) items are on \(model.drive?.name ?? "the drive").")
-                    .accessibilityIdentifier("allBackedUp")
+            Card(icon: "checkmark.circle.fill", title: known == 0 ? "Nothing new to back up" : "Everything is backed up", tint: .green) {
+                if known > 0 {
+                    Text("\(known) items on this iPhone are also on \(model.drive?.name ?? "the drive").")
+                        .accessibilityIdentifier("allBackedUp")
+                }
+                Text("The backup holds \(model.drive?.backup.records.count ?? 0) items in total.").foregroundStyle(.secondary)
+                incompleteNote(plan)
             }
         } else {
             Card(icon: "externaldrive.fill", title: "\(plan.new.count) new items") {
@@ -118,12 +139,16 @@ struct HomeView: View {
                     Label("This backup is too large for the drive by \(about)\(size(missing)).", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                     BigButton("Choose Years") { isChoosingYears = true }
-                    let some = plan.selection(plan.fittingScope)
-                    if !some.isEmpty {
-                        Button("Back Up What Fits (\(some.count) oldest)") { model.backUp(plan.fittingScope) }
-                            .buttonStyle(.bordered).controlSize(.large)
+                    let count = plan.countFitting(bytes: plan.fittingBytes)
+                    if count > 0 {
+                        Button("Back Up What Fits (about \(count), oldest first)") {
+                            model.backUp(.oldestFitting(bytes: plan.fittingBytes))
+                        }
+                        .buttonStyle(.bordered).controlSize(.large)
                     }
                     Button("Try Everything Anyway") { model.backUp(.everything) }
+                    Text("You can also use a larger drive. Photos kept only in iCloud are counted here but cannot be copied, so the real need may be smaller.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 default:
                     if verdict == .tight {
                         Label("It might not fit. If the drive fills up, the backup stops and keeps what was copied.",
@@ -134,9 +159,17 @@ struct HomeView: View {
                         Button("Choose Years") { isChoosingYears = true }
                     }
                 }
+                incompleteNote(plan)
             }
             .disabled(model.isBusy)
         }
+    }
+}
+
+@MainActor @ViewBuilder private func incompleteNote(_ plan: BackupPlan) -> some View {
+    if !plan.incomplete.isEmpty {
+        Text("\(plan.incomplete.count) items were copied, but Photos is missing part of them, such as the video of a Live Photo. They always stay on the iPhone.")
+            .font(.footnote).foregroundStyle(.secondary)
     }
 }
 
@@ -226,6 +259,7 @@ private struct DimScreen: View {
         }
         .contentShape(.rect)
         .onTapGesture { isDimmed = false }
+        .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
@@ -234,10 +268,14 @@ private struct DimScreen: View {
 
 private struct ReportCard: View {
     let report: BackupReport
+    let wasPausedInBackground: Bool
+
+    private var hasGaps: Bool { !report.failures.isEmpty || !report.notOnPhone.isEmpty || report.incomplete > 0 }
 
     private var title: String {
         switch report.stop {
-        case nil: report.failures.isEmpty && report.notOnPhone.isEmpty ? "Backup complete" : "Backup finished, with gaps"
+        case nil: hasGaps ? "Backup finished, with gaps" : "Backup complete"
+        case .reachedLimit: "Backed up what fits"
         case .stoppedByUser: "Backup paused"
         case .driveFull: "The drive is full"
         case .driveDisconnected: "The drive was disconnected"
@@ -246,9 +284,10 @@ private struct ReportCard: View {
     }
 
     var body: some View {
-        let good = report.stop == nil && report.failures.isEmpty && report.notOnPhone.isEmpty
+        let good = report.stop == nil && !hasGaps
         Card(icon: good ? "checkmark.seal.fill" : "exclamationmark.circle", title: title, tint: good ? .green : .orange) {
             Text("\(report.copied) copied and verified, \(size(report.copiedBytes)).").accessibilityIdentifier("copied")
+            if wasPausedInBackground { Text("It was ended while the app was in the background. Tap Back Up Now to continue.") }
             if report.recognized > 0 { Text("\(report.recognized) were already on the drive.") }
             if report.remaining > 0 { Text("\(report.remaining) left. The next backup continues from here.") }
             if !report.notOnPhone.isEmpty {
@@ -261,6 +300,8 @@ private struct ReportCard: View {
                     }
                 }
             }
+            if report.incomplete > 0 { Text("For \(report.incomplete), Photos is missing part of the item. What exists was copied.") }
+            if report.stop != .driveDisconnected { Text("It is safe to unplug the drive now.") }
             Text("Photos in a locked Hidden album are not included. iOS hides them from apps.")
                 .font(.footnote).foregroundStyle(.secondary)
         }

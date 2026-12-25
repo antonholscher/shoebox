@@ -126,11 +126,6 @@ public struct AssetFiles: Hashable, Sendable {
         self.resources = resources
         self.problem = problem
     }
-
-    /// Changes when files are added, removed or replaced by a different kind.
-    public var signature: String {
-        resources.map { "\($0.typeCode):\($0.filename ?? "")" }.sorted().joined(separator: "|")
-    }
 }
 
 public enum SourceError: Error, Equatable, Sendable {

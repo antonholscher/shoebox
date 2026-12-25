@@ -84,6 +84,8 @@ final class FaultyVolume: BackupVolume, @unchecked Sendable {
     var corruptAlways = false
     var tearManifest = false
     var fileReads = 0
+    var largestFile: Int64?
+    var blockBytes: Int64 = 1
 
     init(_ root: URL) { disk = DiskVolume(root: root) }
 
@@ -156,8 +158,8 @@ final class Bench {
         return try BackupDrive(volume: volume)
     }
 
-    func engine(_ drive: BackupDrive, calendar: Calendar = utc) -> BackupEngine {
-        BackupEngine(source: library, drive: drive, calendar: calendar)
+    func engine(_ drive: BackupDrive, timeZone: TimeZone = utc.timeZone) -> BackupEngine {
+        BackupEngine(source: library, drive: drive, timeZone: timeZone)
     }
 
     @discardableResult

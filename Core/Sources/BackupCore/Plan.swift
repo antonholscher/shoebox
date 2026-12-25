@@ -5,7 +5,7 @@ public enum BackupScope: Hashable, Sendable {
     case everything
     /// Year 0 stands for photos without a date.
     case years(Set<Int>)
-    /// The oldest photos first, stopping before this many bytes are used.
+    /// The oldest photos first, stopping before more than this many bytes are written.
     case oldestFitting(bytes: Int64)
 }
 
@@ -37,6 +37,8 @@ public enum FitVerdict: Hashable, Sendable {
 public struct BackupPlan: Sendable {
     public let new: [PlannedAsset]
     public let alreadyBackedUp: [AssetSummary]
+    /// Copied as far as possible, but Photos is missing part of the item.
+    public let incomplete: [AssetSummary]
     public let years: [YearSummary]
     public let freeBytes: Int64?
     /// True when some sizes had to be guessed.
@@ -53,19 +55,22 @@ public struct BackupPlan: Sendable {
         switch scope {
         case .everything: return new
         case .years(let years): return new.filter { years.contains($0.month.year) }
-        case .oldestFitting(let limit):
-            var left = limit
-            // Undated photos sort first but are the least useful, so they go last here.
-            let ordered = new.filter { !$0.month.isUnknown } + new.filter { $0.month.isUnknown }
-            return Array(ordered.prefix { asset in
-                left -= asset.bytes
-                return left >= 0
-            })
+        case .oldestFitting:
+            // All of them: the run itself stops at the limit, because items that turn out to be only
+            // in iCloud use no space. Undated photos go last.
+            return new.filter { !$0.month.isUnknown } + new.filter { $0.month.isUnknown }
         }
     }
 
+    /// About how many items a run limited to this many bytes will reach.
+    public func countFitting(bytes: Int64) -> Int {
+        var left = bytes
+        return selection(.oldestFitting(bytes: bytes)).prefix { left -= $0.bytes; return left >= 0 }.count
+    }
+
     public func verdict(for scope: BackupScope) -> FitVerdict {
-        verdict(bytes: selection(scope).reduce(0) { $0 + $1.bytes })
+        if case .oldestFitting(let limit) = scope { return verdict(bytes: min(limit, newBytes)) }
+        return verdict(bytes: selection(scope).reduce(0) { $0 + $1.bytes })
     }
 
     public func verdict(bytes: Int64) -> FitVerdict {
@@ -77,12 +82,12 @@ public struct BackupPlan: Sendable {
         return .fits
     }
 
-    /// The largest amount worth starting with on this drive.
-    public var fittingScope: BackupScope {
-        guard let freeBytes else { return .everything }
+    /// The most to write to this drive in one go.
+    public var fittingBytes: Int64 {
+        guard let freeBytes else { return .max }
         var usable = freeBytes - Self.reserve(for: freeBytes)
         if isEstimate { usable = usable / 6 * 5 }
-        return .oldestFitting(bytes: max(0, usable))
+        return max(0, usable)
     }
 }
 
@@ -90,15 +95,31 @@ public struct BackupPlan: Sendable {
 struct FolderIndex {
     private let volume: any BackupVolume
     private var folders: [String: [String: DriveEntry]] = [:]
+    /// For each folder, the keys of numbered files such as "a (2).jpg" listed under "a.jpg".
+    private var numbered: [String: [String: [String]]] = [:]
 
     init(volume: any BackupVolume) { self.volume = volume }
 
     mutating func entries(_ folder: String) throws -> [String: DriveEntry] {
         if let known = folders[folder] { return known }
         var found: [String: DriveEntry] = [:]
-        for entry in try volume.list(folder) { found[FileNaming.key(entry.name)] = entry }
+        numbered[folder] = [:]
+        for entry in try volume.list(folder) {
+            found[FileNaming.key(entry.name)] = entry
+            noteNumber(entry.name, in: folder)
+        }
         folders[folder] = found
         return found
+    }
+
+    private mutating func noteNumber(_ name: String, in folder: String) {
+        if let base = FileNaming.base(name) { numbered[folder]?[base.key, default: []].append(FileNaming.key(name)) }
+    }
+
+    /// Files called `name`, or `name` with a number added.
+    mutating func variants(of name: String, in folder: String) throws -> [DriveEntry] {
+        let entries = try entries(folder), key = FileNaming.key(name)
+        return ([key] + (numbered[folder]?[key] ?? []).sorted()).compactMap { entries[$0] }.filter(\.isFile)
     }
 
     /// A folder listing can come back incomplete, so a missing file is confirmed by asking directly.
@@ -106,12 +127,14 @@ struct FolderIndex {
         if let entry = try entries(path.folder)[FileNaming.key(path.name)] { return entry }
         guard let entry = try volume.entry(at: path) else { return nil }
         folders[path.folder]?[FileNaming.key(path.name)] = entry
+        noteNumber(path.name, in: path.folder)
         return entry
     }
 
     mutating func add(_ path: DrivePath, bytes: Int64) throws {
         _ = try entries(path.folder)
         folders[path.folder]?[FileNaming.key(path.name)] = DriveEntry(name: path.name, bytes: bytes, isFile: true)
+        noteNumber(path.name, in: path.folder)
     }
 
     mutating func hasAllFiles(of record: AssetRecord) throws -> Bool {

@@ -19,9 +19,10 @@ public struct AssetRecord: Hashable, Codable, Sendable {
     public var captureDate: Date?
     public var modificationDate: Date?
     public var adjustmentDate: Date?
-    public var signature: String
     /// False when Photos did not list files that should exist. Such an asset is never deleted.
     public var isComplete: Bool
+    /// Set when a check found the copy damaged or outdated, so the next backup saves it again.
+    public var needsCopy: Bool?
     public var files: [FileRecord]
     public var savedAt: Date
     // Kept because these live in the photo library and are not always inside the files.
@@ -38,6 +39,12 @@ public struct AssetRecord: Hashable, Codable, Sendable {
 
     func isUntouched(_ asset: AssetSummary) -> Bool {
         matches(asset) && Self.same(modificationDate, asset.modificationDate)
+    }
+
+    /// Whether Photos still lists the same kinds of files. Names are ignored: iOS reports them
+    /// differently between versions.
+    func hasSameParts(as files: AssetFiles) -> Bool {
+        files.resources.map(\.typeCode).sorted() == self.files.map(\.typeCode).sorted()
     }
 
     static func same(_ a: Date?, _ b: Date?) -> Bool {
@@ -69,9 +76,8 @@ public final class BackupDrive: @unchecked Sendable {
 
     private struct State {
         var records: [String: AssetRecord] = [:]
-        var digests: [String: FileDigest] = [:]
-        /// Files whose contents were read back from the drive since it was opened.
-        var checked: Set<String> = []
+        /// Files read back from the drive during the current run or check, and how they looked then.
+        var checked: [String: (digest: FileDigest, entry: DriveEntry)] = [:]
         var needsNewline = false
     }
     private let state: Locked<State>
@@ -106,7 +112,6 @@ public final class BackupDrive: @unchecked Sendable {
         for line in Self.lines(manifest) {
             guard let record = try? decoder.decode(AssetRecord.self, from: line) else { continue }
             loaded.records[record.asset] = record
-            for file in record.files { loaded.digests[FileNaming.key(file.path.text)] = file.digest }
         }
         loaded.needsNewline = !manifest.isEmpty && manifest.last != 0x0A
         state = Locked(loaded)
@@ -127,7 +132,6 @@ public final class BackupDrive: @unchecked Sendable {
             try volume.appendPrivate(data, to: PrivateFolder.manifest, flush: flush)
             state.needsNewline = false
             state.records[record.asset] = record
-            for file in record.files { state.digests[FileNaming.key(file.path.text)] = file.digest }
         }
     }
 
@@ -136,20 +140,22 @@ public final class BackupDrive: @unchecked Sendable {
         try volume.appendPrivate(Data(), to: PrivateFolder.manifest, flush: true)
     }
 
-    func markChecked(_ path: DrivePath, _ digest: FileDigest) {
-        state.with {
-            $0.checked.insert(FileNaming.key(path.text))
-            $0.digests[FileNaming.key(path.text)] = digest
-        }
+    /// Checks only count within one run or review: in between, the drive may have been elsewhere.
+    func forgetChecks() { state.with { $0.checked = [:] } }
+
+    func markChecked(_ path: DrivePath, _ digest: FileDigest) throws {
+        guard let entry = try volume.entry(at: path) else { return }
+        state.with { $0.checked[FileNaming.key(path.text)] = (digest, entry) }
     }
 
-    func wasChecked(_ path: DrivePath) -> Bool {
-        state.with { $0.checked.contains(FileNaming.key(path.text)) }
-    }
-
-    /// The digest of a file whose contents were read since the drive was opened.
     func checkedDigest(_ path: DrivePath) -> FileDigest? {
-        state.with { $0.checked.contains(FileNaming.key(path.text)) ? $0.digests[FileNaming.key(path.text)] : nil }
+        state.with { $0.checked[FileNaming.key(path.text)]?.digest }
+    }
+
+    /// Whether the file matched its record when it was read, and has not been touched since.
+    func isProven(_ file: FileRecord) throws -> Bool {
+        guard let checked = state.with({ $0.checked[FileNaming.key(file.path.text)] }) else { return false }
+        return try checked.digest == file.digest && volume.entry(at: file.path) == checked.entry
     }
 
     /// Whether this is still the same drive, with the same backup on it.
@@ -184,13 +190,15 @@ public enum BackupFolder {
     /// Returns the picked folder itself if it already is a backup. Otherwise uses "Photo Backup"
     /// inside it, or "Photo Backup 2" and so on when that name belongs to something else.
     public static func locate(in picked: URL) throws -> URL {
-        if isBackup(picked) { return picked }
+        if let found = existing(in: picked) { return found }
+        // The user picked our folder itself, but its hidden part is gone.
+        if isOurName(picked.lastPathComponent), looksLikeOurs(picked) { return picked }
         for number in 1...99 {
             let name = number == 1 ? defaultName : "\(defaultName) \(number)"
             let candidate = picked.appendingPathComponent(name, isDirectory: true)
             var isDirectory: ObjCBool = false
             if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDirectory) {
-                if isDirectory.boolValue, isBackup(candidate) || looksLikeOurs(candidate) { return candidate }
+                if isDirectory.boolValue, looksLikeOurs(candidate) { return candidate }
                 continue
             }
             try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: false)
@@ -210,6 +218,10 @@ public enum BackupFolder {
     static func isBackup(_ folder: URL) -> Bool {
         let marker = folder.appendingPathComponent(PrivateFolder.name).appendingPathComponent(PrivateFolder.marker)
         return FileManager.default.fileExists(atPath: marker.path)
+    }
+
+    private static func isOurName(_ name: String) -> Bool {
+        name == defaultName || (name.hasPrefix(defaultName + " ") && Int(name.dropFirst(defaultName.count + 1)) != nil)
     }
 
     /// A backup whose hidden folder was removed: nothing but year folders, or empty.

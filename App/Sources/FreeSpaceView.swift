@@ -40,7 +40,7 @@ struct FreeSpaceView: View {
                 ForEach(model.plan?.years ?? []) { Text(yearName($0.year)).tag(Int?.some($0.year)) }
             }
         } footer: {
-            Text("Each photo is checked against its copy on the drive first. Copies from an earlier session are read again in full, which takes a while for large backups.")
+            Text("Every copy is read back from the drive in full first, which takes about as long as copying it. For the strictest check, unplug the drive and plug it in again before you start.")
         }
         Section {
             Button("Check Photos") { Task { await model.reviewDeletion(years: year.map { [$0] }) } }
@@ -58,8 +58,10 @@ struct FreeSpaceView: View {
 
     @ViewBuilder private func result(_ review: DeletionReview) -> some View {
         Section {
+            LabeledContent("Photos from", value: model.reviewedYears.map { $0.map(yearName).joined(separator: ", ") } ?? "All years")
             LabeledContent("Can be removed", value: "\(review.ready.count)")
             LabeledContent("Space", value: size(review.readyBytes))
+            Button("Choose Other Photos") { understands = false; model.clearReview() }
         }
         if !review.kept.isEmpty {
             Section("Stays on iPhone") {
@@ -93,6 +95,7 @@ struct FreeSpaceView: View {
 }
 
 struct DeletionCard: View {
+    @Environment(AppModel.self) private var model
     let result: AppModel.DeletionResult
 
     var body: some View {
@@ -104,8 +107,9 @@ struct DeletionCard: View {
                 Text("This also erases anything else in Recently Deleted. If you skip it, iOS erases them after about 30 days.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            Button("Done") { model.dismissDeletion() }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("deletionResult")
     }
 }

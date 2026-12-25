@@ -50,8 +50,7 @@ import Testing
         b.library.add("a", "2025-08-31 23:30")
         try await b.backUp()
         try FileManager.default.removeItem(at: b.root.appendingPathComponent(PrivateFolder.name))
-        var tokyo = utc; tokyo.timeZone = TimeZone(secondsFromGMT: 9 * 3600)!
-        let engine = b.engine(try b.open(), calendar: tokyo)
+        let engine = b.engine(try b.open(), timeZone: TimeZone(secondsFromGMT: 9 * 3600)!)
         let report = await engine.run(try await engine.plan().new)
         #expect(report.recognized == 1 && b.files().count == 1)
     }
@@ -126,12 +125,52 @@ import Testing
         #expect(try await b.engine(b.open()).reviewDeletion().ready.count == 1)
     }
 
+    @Test func laterPartsKeepTheNumberOfTheirPhoto() async throws {
+        let b = try Bench(); b.library.add("a", "2025-08-01"); b.library.add("b", "2025-08-02"); try await b.backUp()
+        b.library["b"]!.files.append(.init(type: 5, role: .edited, name: "FullSizeRender.heic", data: Data("e".utf8)))
+        b.library["b"]!.summary.adjustmentDate = day("2025-09-01")
+        try await b.backUp()
+        #expect(b.get("2025/08/IMG_0001_edited (2).heic") == Data("e".utf8))
+    }
+
+    @Test func itemsWithMissingPartsAreReportedOnceAndRetriedWhenRepaired() async throws {
+        let b = try Bench(); b.library.add("a", "2025-08-01"); b.library["a"]!.problem = "video missing"
+        let report = try await b.backUp()
+        #expect(report.copied == 1 && report.incomplete == 1)
+        let plan = try await b.engine(b.open()).plan()
+        #expect(plan.new.isEmpty && plan.incomplete.count == 1 && plan.alreadyBackedUp.isEmpty)
+        b.library["a"]!.problem = nil
+        b.library["a"]!.files.append(.init(type: 9, role: .original, name: "IMG_0001.MOV", data: Data("m".utf8)))
+        #expect(try await b.backUp().copied == 1)
+        #expect(try await b.engine(b.open()).plan().alreadyBackedUp.count == 1)
+    }
+
+    @Test func errorsNeverCarryNamesFromTheDrive() async throws {
+        let b = try Bench(); try b.put("2025", Data())
+        b.library.add("a", "2025-08-20", name: "Secret.jpg")
+        let report = try await b.backUp()
+        #expect(report.failures.count == 1)
+        #expect(!report.failures[0].reason.contains("Secret") && !report.failures[0].reason.contains("2025"))
+    }
+
+    @Test func largeMonthsStayFast() async throws {
+        let b = try Bench()
+        for i in 0..<3000 { b.library.add("\(i)", "2025-08-01", name: "IMG_\(i).HEIC") }
+        let started = ContinuousClock.now
+        let report = try await b.backUp()
+        let time = ContinuousClock.now - started
+        #expect(report.copied == 3000)
+        print("3000 items: \(time)")
+        #expect(time < .seconds(30))
+    }
+
     @Test func fileRemovedFromDriveIsCopiedAgain() async throws {
         let b = try Bench()
         b.library.add("a", "2025-08-20"); try await b.backUp()
         try FileManager.default.removeItem(at: b.root.appendingPathComponent("2025/08/IMG_0001.HEIC"))
         #expect(try await b.engine(b.open()).reviewDeletion().kept == [.missingFromDrive: 1])
         #expect(try await b.backUp().copied == 1)
+        #expect(try await b.engine(b.open()).reviewDeletion().ready.count == 1)
     }
 
     @Test func iCloudOnlyItemsAreCountedAndSkipped() async throws {
@@ -152,6 +191,16 @@ import Testing
         _ = try BackupDrive(volume: DiskVolume(root: second))
         #expect(try BackupFolder.locate(in: b.root).path == second.path)
         #expect(try BackupFolder.locate(in: second).path == second.path)
+        // The first folder disappears: the existing backup must still win over making a new one.
+        try FileManager.default.removeItem(at: b.root.appendingPathComponent("Photo Backup"))
+        #expect(try BackupFolder.locate(in: b.root).path == second.path)
+        // The hidden folder is lost and the user picks the backup folder itself.
+        try FileManager.default.removeItem(at: second.appendingPathComponent(PrivateFolder.name))
+        try b.put("Photo Backup 2/2025/08/a.jpg", Data("a".utf8))
+        #expect(try BackupFolder.locate(in: second).path == second.path)
+        // Somebody's own archive by year is not ours to use.
+        try b.put("Archive/2020/a.jpg", Data("a".utf8))
+        #expect(try BackupFolder.locate(in: b.root.appendingPathComponent("Archive")).lastPathComponent == "Photo Backup")
     }
 }
 
@@ -162,9 +211,18 @@ import Testing
         #expect(FileNaming.sanitize("CON.jpg") == "_CON.jpg")
         #expect(FileNaming.sanitize("name. ") == "name")
         #expect(FileNaming.sanitize(String(repeating: "å", count: 300) + ".heic").utf8.count < 230)
-        #expect(FileNaming.isVariant("img_1 (12).heic", of: "IMG_1.HEIC"))
-        #expect(!FileNaming.isVariant("IMG_1 (x).HEIC", of: "IMG_1.HEIC"))
-        #expect(!FileNaming.isVariant("IMG_10.HEIC", of: "IMG_1.HEIC"))
+        #expect(FileNaming.number(of: "img_1 (12).heic", for: "IMG_1.HEIC") == 12)
+        #expect(FileNaming.number(of: "IMG_1.HEIC", for: "IMG_1.HEIC") == 1)
+        #expect(FileNaming.number(of: "a (2).jpg", for: "a (2).jpg") == 1)
+        #expect(FileNaming.number(of: "IMG_1 (x).HEIC", for: "IMG_1.HEIC") == nil)
+        #expect(FileNaming.number(of: "IMG_10.HEIC", for: "IMG_1.HEIC") == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func veryLongNamesStillWork() {
+        let long = String(repeating: "写", count: 60) + ".jpg"
+        let make = { (t: Int, r: ResourceRole) in SourceResource(index: 0, typeCode: t, role: r, filename: long) }
+        let names = FileNaming.names(for: [make(1, .original), make(5, .edited), make(6, .edited), make(7, .editData)])
+        #expect(Set(names).count == 4 && names.allSatisfy { $0.utf8.count < 200 && $0.hasSuffix(".jpg") })
     }
 
     @Test func rejectsPathsThatEscape() {

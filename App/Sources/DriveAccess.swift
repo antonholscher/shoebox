@@ -23,11 +23,14 @@ final class FolderAccess: Sendable {
 }
 
 enum DriveAccessError: LocalizedError {
-    case onThisPhone, noAccess
+    case onThisPhone, onNetwork, noAccess, readOnly, full
 
     var errorDescription: String? {
         switch self {
         case .onThisPhone: "That folder is on the iPhone itself. Choose a folder on your external drive."
+        case .onNetwork: "That folder is on a network server. Choose a folder on a drive plugged into this iPhone."
+        case .readOnly: "This drive can only be read. Drives formatted as NTFS cannot be written by iPhone; use exFAT. Some drives also have a write-protection switch."
+        case .full: "The drive is completely full."
         case .noAccess: "iOS did not give access to that folder. Unplug the drive, plug it back in and try again."
         }
     }
@@ -43,6 +46,7 @@ enum DriveAccess {
     static func open(picked: URL) async throws -> ConnectedDrive {
         let access = FolderAccess(picked)
         if !TestSupport.isActive, isOnThisPhone(picked) { throw DriveAccessError.onThisPhone }
+        if isOnNetwork(picked) { throw DriveAccessError.onNetwork }
         let drive = try connect(picked, access: access)
         do {
             UserDefaults.standard.set(try picked.bookmarkData(), forKey: bookmarkKey)
@@ -72,13 +76,27 @@ enum DriveAccess {
 
     private static func connect(_ url: URL, access: FolderAccess) throws -> ConnectedDrive {
         let folder: URL
-        do { folder = try BackupFolder.locate(in: url) } catch let error as NSError where error.domain == NSCocoaErrorDomain {
+        if (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly == true { throw DriveAccessError.readOnly }
+        do { folder = try BackupFolder.locate(in: url) } catch let error as CocoaError {
             Diagnostics.log("folder not usable: \(Diagnostics.code(error))")
-            throw DriveAccessError.noAccess
+            switch error.code {
+            case .fileWriteVolumeReadOnly: throw DriveAccessError.readOnly
+            case .fileWriteOutOfSpace: throw DriveAccessError.full
+            default: throw DriveAccessError.noAccess
+            }
         }
         let volumeName = (try? url.resourceValues(forKeys: [.volumeLocalizedNameKey]))?.volumeLocalizedName
         return ConnectedDrive(backup: try BackupDrive(volume: DiskVolume(root: folder)), folder: folder,
                               name: volumeName ?? url.lastPathComponent, access: access)
+    }
+
+    /// Only refuses what is certainly a server. The type is logged to learn how real drives look.
+    private static func isOnNetwork(_ url: URL) -> Bool {
+        var info = statfs()
+        guard statfs(url.path, &info) == 0 else { return false }
+        let type = withUnsafeBytes(of: info.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        Diagnostics.log("file system \(type), local=\(info.f_flags & UInt32(MNT_LOCAL) != 0), block=\(info.f_bsize)")
+        return ["smbfs", "nfs", "webdav", "afpfs"].contains(type.lowercased())
     }
 
     private static func isOnThisPhone(_ url: URL) -> Bool {

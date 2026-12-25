@@ -40,16 +40,16 @@ final class BackupFlowTests: XCTestCase {
         app.scrollTo(understand).switches.firstMatch.tap()
         app.scrollTo(app.buttons["remove"]).tap()
         answer(["Delete"])
-        let result = app.descendants(matching: .any)["deletionResult"].firstMatch
+        let result = app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'moved to Recently Deleted'")).firstMatch
         XCTAssertTrue(result.waitForExistence(timeout: 60), app.debugDescription)
-        XCTAssertTrue(result.label.contains("moved to Recently Deleted"), result.label)
         snapshot("5-removed")
 
         // A second launch must recognise the same drive and find nothing to do.
         app.terminate()
         app.launchArguments = ["-test-drive"]
         app.launch()
-        XCTAssertTrue(app.staticTexts["allBackedUp"].waitForExistence(timeout: 60), app.debugDescription)
+        let nothingNew = app.staticTexts.containing(NSPredicate(format: "label IN {'Nothing new to back up', 'Everything is backed up'}")).firstMatch
+        XCTAssertTrue(nothingNew.waitForExistence(timeout: 60), app.debugDescription)
         snapshot("6-second-launch")
     }
 

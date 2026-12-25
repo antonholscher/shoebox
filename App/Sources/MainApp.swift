@@ -29,8 +29,7 @@ struct StartBackupIntent: AppIntent {
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @MainActor func perform() async throws -> some IntentResult {
-        AppModel.shared.startWhenReady = true
-        await AppModel.shared.scanIfPossible()
+        await AppModel.shared.requestBackup()
         return .result()
     }
 }

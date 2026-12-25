@@ -29,11 +29,45 @@ public final class DiskVolume: BackupVolume {
     // MARK: Looking
 
     public func freeBytes() throws -> Int64? {
+        #if canImport(Darwin)
+        var info = statfs()
+        guard statfs(rootPath, &info) == 0 else { throw failure("check free space") }
+        return Int64(clamping: info.f_bavail) * Int64(info.f_bsize)
+        #else
         var info = statvfs()
         guard statvfs(rootPath, &info) == 0 else { throw failure("check free space") }
         let blockSize = info.f_frsize > 0 ? UInt64(info.f_frsize) : UInt64(info.f_bsize)
         guard blockSize > 0 else { return nil }
         return Int64(clamping: UInt64(info.f_bavail).multipliedReportingOverflow(by: blockSize).partialValue)
+        #endif
+    }
+
+    private static func modified(_ info: stat) -> Double {
+        #if canImport(Darwin)
+        let time = info.st_mtimespec
+        #else
+        let time = info.st_mtim
+        #endif
+        return Double(time.tv_sec) + Double(time.tv_nsec) / 1e9
+    }
+
+    public var blockBytes: Int64 {
+        #if canImport(Darwin)
+        var info = statfs()
+        let size = statfs(rootPath, &info) == 0 ? Int64(info.f_bsize) : 0
+        #else
+        var info = statvfs()
+        let size = statvfs(rootPath, &info) == 0 ? Int64(info.f_frsize) : 0
+        #endif
+        return max(4096, size)
+    }
+
+    public var largestFile: Int64? {
+        #if canImport(Darwin)
+        (try? root.resourceValues(forKeys: [.volumeMaximumFileSizeKey]))?.volumeMaximumFileSize.map(Int64.init)
+        #else
+        nil
+        #endif
     }
 
     public func entry(at path: DrivePath) throws -> DriveEntry? {
@@ -47,9 +81,10 @@ public final class DiskVolume: BackupVolume {
                 try requireRoot()
                 return nil
             }
-            throw failure("look at \(name)")
+            throw failure("look at a file")
         }
-        return DriveEntry(name: name, bytes: Int64(info.st_size), isFile: info.st_mode & S_IFMT == S_IFREG)
+        return DriveEntry(name: name, bytes: Int64(info.st_size), isFile: info.st_mode & S_IFMT == S_IFREG,
+                          modified: Self.modified(info))
     }
 
     public func list(_ folder: String) throws -> [DriveEntry] {
@@ -59,7 +94,7 @@ public final class DiskVolume: BackupVolume {
                 try requireRoot()
                 return []
             }
-            throw failure("open \(folder)")
+            throw failure("open a folder")
         }
         defer { closedir(directory) }
 
@@ -67,7 +102,7 @@ public final class DiskVolume: BackupVolume {
         while true {
             errno = 0
             guard let item = readdir(directory) else {
-                if errno != 0 { throw failure("list \(folder)") }
+                if errno != 0 { throw failure("list a folder") }
                 break
             }
             let name = withUnsafePointer(to: &item.pointee.d_name) {
@@ -112,7 +147,11 @@ public final class DiskVolume: BackupVolume {
         guard descriptor >= 0 else { throw failure("open a file to read") }
         defer { close(descriptor) }
         #if canImport(Darwin)
-        if bypassCache { _ = fcntl(descriptor, F_NOCACHE, 1) }
+        if bypassCache {
+            // Without this, a file that was just written can be "read back" from the phone's memory.
+            dropCachedPages(descriptor)
+            _ = fcntl(descriptor, F_NOCACHE, 1)
+        }
         #endif
 
         let size = 1 << 20
@@ -129,6 +168,24 @@ public final class DiskVolume: BackupVolume {
             try body(Data(bytesNoCopy: buffer, count: count, deallocator: .none))
         }
     }
+
+    #if canImport(Darwin)
+    private func dropCachedPages(_ descriptor: Int32) {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_size > 0 else { return }
+        // In windows, so that very large videos do not need one huge mapping.
+        let window: off_t = 256 << 20
+        var offset: off_t = 0
+        while offset < info.st_size {
+            let length = Int(min(window, info.st_size - offset))
+            if let pages = mmap(nil, length, PROT_READ, MAP_SHARED, descriptor, offset), pages != MAP_FAILED {
+                _ = msync(pages, length, MS_SYNC | MS_INVALIDATE)
+                munmap(pages, length)
+            }
+            offset += window
+        }
+    }
+    #endif
 
     // MARK: Writing
 
@@ -205,7 +262,7 @@ public final class DiskVolume: BackupVolume {
             }
             var info = stat()
             guard lstat(path, &info) == 0 else { throw failure("look at a folder") }
-            guard info.st_mode & S_IFMT == S_IFDIR else { throw VolumeError.notAFolder(String(part)) }
+            guard info.st_mode & S_IFMT == S_IFDIR else { throw VolumeError.notAFolder }
         }
     }
 

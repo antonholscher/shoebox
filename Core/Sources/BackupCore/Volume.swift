@@ -6,7 +6,8 @@ public enum VolumeError: Error, Equatable, Sendable {
     /// FAT32 cannot hold files of 4 GB or more.
     case fileTooLarge
     case nameTaken
-    case notAFolder(String)
+    case notAFolder
+    /// `action` never contains names from the drive, because it can end up in the shared log.
     case io(code: Int32, action: String)
 }
 
@@ -14,9 +15,11 @@ public struct DriveEntry: Hashable, Sendable {
     public var name: String
     public var bytes: Int64
     public var isFile: Bool
+    public var modified: Double
 
-    public init(name: String, bytes: Int64, isFile: Bool) {
+    public init(name: String, bytes: Int64, isFile: Bool, modified: Double = 0) {
         self.name = name
+        self.modified = modified
         self.bytes = bytes
         self.isFile = isFile
     }
@@ -37,6 +40,10 @@ public protocol PartialFile: AnyObject, Sendable {
 /// unfinished copies, and publishing fails if the name is taken.
 public protocol BackupVolume: Sendable {
     func freeBytes() throws -> Int64?
+    /// Files take up whole blocks of this size, which adds up on drives with large blocks.
+    var blockBytes: Int64 { get }
+    /// The largest single file the drive's format can hold, if known.
+    var largestFile: Int64? { get }
     /// nil when there is nothing at the path.
     func entry(at path: DrivePath) throws -> DriveEntry?
     /// An empty list when the folder does not exist.

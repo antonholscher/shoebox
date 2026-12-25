@@ -41,6 +41,14 @@ import Testing
         #expect(report.stop == nil && report.copied == 1 && b.leftovers().isEmpty)
     }
 
+    @Test func oversizedFileIsSkippedBeforeCopying() async throws {
+        let b = try Bench()
+        b.library.add("a", "2025-08-01", name: "a.mov", data: Data(count: 5000)); b.library.add("b", "2025-08-02", name: "b.jpg")
+        let drive = try b.open(); b.volume.largestFile = 4000
+        let report = try await b.backUp(drive)
+        #expect(report.copied == 1 && report.failures.count == 1 && b.library.streams.with { $0 } == 1)
+    }
+
     @Test func stoppingMidFileLeavesNothingBehind() async throws {
         let b = try Bench(); b.library.add("a", "2025-08-20", data: Data(repeating: 7, count: 50_000))
         let stop = StopSignal(); let chunks = Locked(0)
@@ -102,7 +110,7 @@ import Testing
         BackupPlan(new: sizes.enumerated().map { i, s in
             PlannedAsset(summary: AssetSummary(id: "\(i)", captureDate: s.0.map(day)),
                          month: CaptureMonth(date: s.0.map(day), calendar: utc), bytes: s.1)
-        }, alreadyBackedUp: [], years: [], freeBytes: free, isEstimate: estimate)
+        }, alreadyBackedUp: [], incomplete: [], years: [], freeBytes: free, isEstimate: estimate)
     }
     private let gb: Int64 = 1_000_000_000
 
@@ -111,8 +119,8 @@ import Testing
         guard case .tooLarge(let missing) = p.verdict(for: .everything) else { Issue.record("should not fit"); return }
         #expect(missing == 77 * gb)
         #expect(p.verdict(for: .years([2024, 2025])) == .fits)
-        let some = p.selection(p.fittingScope)
-        #expect(some.map(\.month.year) == [2023] && p.verdict(for: p.fittingScope) == .fits)
+        #expect(p.countFitting(bytes: p.fittingBytes) == 1 && p.verdict(for: .oldestFitting(bytes: p.fittingBytes)) == .fits)
+        #expect(p.selection(.oldestFitting(bytes: 1)).map(\.month.year) == [2023, 2024, 2025, 0])
     }
 
     @Test func estimatesNearTheLimitAreFlagged() {
@@ -131,6 +139,21 @@ import Testing
         #expect(p.newBytes == 700 && !p.isEstimate)
         b.library.reportsSizes = false
         #expect(try await b.engine(b.open()).plan().isEstimate)
+    }
+
+    @Test func limitedRunSkipsPastICloudItemsAndStopsAtTheLimit() async throws {
+        let b = try Bench()
+        for i in 1...6 { b.library.add("\(i)", "2025-08-0\(i)", name: "\(i).jpg", data: Data(count: 100)) }
+        for i in 1...3 { b.library["\(i)"]!.error = .notOnPhone }
+        let engine = b.engine(try b.open())
+        let report = await engine.run(try await engine.plan().selection(.oldestFitting(bytes: 250)), limit: 250)
+        #expect(report.notOnPhone.count == 3 && report.copied == 2 && report.stop == .reachedLimit && report.remaining == 1)
+    }
+
+    @Test func countsWholeBlocks() async throws {
+        let b = try Bench(); b.library.add("a", "2025-01-01", data: Data(count: 10))
+        let drive = try b.open(); b.volume.blockBytes = 131_072
+        #expect(try await b.engine(drive).plan().newBytes == 131_072)
     }
 
     @Test func progressAlwaysRisesAndEndsAtOne() async throws {
@@ -164,11 +187,45 @@ import Testing
         #expect(try await b.engine(b.open()).reviewDeletion().kept == [.damagedOnDrive: 1])
     }
 
-    @Test func freshCopiesAreNotReadAgainButOldOnesAre() async throws {
+    @Test func everyReviewReadsTheDriveAgain() async throws {
         let b = try Bench(); b.library.add("a", "2025-08-01")
-        let drive = try b.open(); try await b.backUp(drive)
-        _ = try await b.engine(drive).reviewDeletion(); #expect(b.volume.fileReads == 0)
-        _ = try await b.engine(b.open()).reviewDeletion(); #expect(b.volume.fileReads == 1)
+        let drive = try b.open(); try await b.backUp(drive); let engine = b.engine(drive)
+        for round in 1...2 {
+            #expect(try await engine.reviewDeletion().ready.count == 1); #expect(b.volume.fileReads == round)
+        }
+        // Damaged while the app was looking away, with the same size and the drive still "open".
+        var data = b.get("2025/08/IMG_0001.HEIC")!; data[0] ^= 1; try b.put("2025/08/IMG_0001.HEIC", data)
+        #expect(try await engine.reviewDeletion().kept == [.damagedOnDrive: 1])
+        // The next backup makes a good copy without touching the damaged one.
+        #expect(try await engine.plan().new.count == 1)
+        #expect(try await b.backUp().copied == 1)
+        #expect(b.get("2025/08/IMG_0001.HEIC") == data)
+        #expect(b.get("2025/08/IMG_0001 (2).HEIC") == Data("contents of a".utf8))
+        #expect(try await b.engine(b.open()).reviewDeletion().ready.count == 1)
+    }
+
+    @Test func fileTouchedBetweenReviewAndDeletionIsKept() async throws {
+        let b = try Bench(); b.library.add("a", "2025-08-01")
+        let drive = try b.open(); try await b.backUp(drive); let engine = b.engine(drive)
+        let ready = try await engine.reviewDeletion().ready
+        #expect(try await engine.confirmDeletion(ready).count == 1)
+        var data = b.get("2025/08/IMG_0001.HEIC")!; data[0] ^= 1; try b.put("2025/08/IMG_0001.HEIC", data)
+        #expect(try await engine.confirmDeletion(ready).isEmpty)
+    }
+
+    @Test func changedContentsAreBackedUpAfterTheReviewNotices() async throws {
+        let b = try Bench(); b.library.add("a", "2025-08-01"); try await b.backUp()
+        b.library["a"]!.files[0].data = Data("replaced".utf8); b.library["a"]!.summary.modificationDate = day("2025-10-01")
+        #expect(try await b.engine(b.open()).reviewDeletion().kept == [.changedSinceBackup: 1])
+        #expect(try await b.backUp().copied == 1)
+        #expect(try await b.engine(b.open()).reviewDeletion().ready.count == 1)
+    }
+
+    @Test func newPlaceAndDateAreSavedBeforeDeletion() async throws {
+        let b = try Bench(); b.library.add("a", "2025-08-01"); try await b.backUp()
+        b.library["a"]!.summary.latitude = 59.3; b.library["a"]!.summary.modificationDate = day("2025-10-01")
+        #expect(try await b.engine(b.open()).reviewDeletion().ready.count == 1)
+        #expect(try b.open().record(for: "a")?.latitude == 59.3)
     }
 
     @Test func touchedItemsAreComparedByContent() async throws {
@@ -205,7 +262,7 @@ import Testing
     @Test func anotherDriveWithoutTheCopiesOffersNothing() async throws {
         let b = try Bench(), other = try Bench()
         b.library.add("a", "2025-08-01"); try await b.backUp()
-        let engine = BackupEngine(source: b.library, drive: try other.open(), calendar: utc)
+        let engine = BackupEngine(source: b.library, drive: try other.open(), timeZone: utc.timeZone)
         #expect(try await engine.reviewDeletion().ready.isEmpty)
     }
 

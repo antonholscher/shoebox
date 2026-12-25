@@ -8,7 +8,8 @@ import UniformTypeIdentifiers
 /// Nothing here may run on the main actor: Photos calls back on its own queues, and Swift 6 stops the
 /// app if a main-actor closure is called from one of them.
 struct PhotoLibrary: PhotoSource {
-    static let stallLimit: TimeInterval = 90
+    /// Seconds without any data before a file is given up.
+    static let stallLimit = 90
 
     var reportsSizes: Bool {
         if #available(iOS 27, *) { true } else { false }
@@ -58,8 +59,13 @@ struct PhotoLibrary: PhotoSource {
         return asset
     }
 
+    // The pools matter: a scan makes tens of thousands of these calls without a pause.
     func files(of assetID: String) async throws -> AssetFiles {
-        let asset = try Self.asset(assetID)
+        try autoreleasepool { try Self.listFiles(of: assetID) }
+    }
+
+    private static func listFiles(of assetID: String) throws -> AssetFiles {
+        let asset = try asset(assetID)
         let resources = PHAssetResource.assetResources(for: asset)
         let types = Set(resources.map(\.type))
         var problem: String?
@@ -70,7 +76,7 @@ struct PhotoLibrary: PhotoSource {
         } else if asset.hasAdjustments, types.isDisjoint(with: [.fullSizePhoto, .fullSizeVideo, .fullSizePairedVideo]) {
             problem = "edited version missing"
         }
-        return AssetFiles(resources: resources.enumerated().map(Self.describe), problem: problem)
+        return AssetFiles(resources: resources.enumerated().map(describe), problem: problem)
     }
 
     private static func describe(_ index: Int, _ resource: PHAssetResource) -> SourceResource {
@@ -98,10 +104,13 @@ struct PhotoLibrary: PhotoSource {
     func stream(
         _ resource: SourceResource, of assetID: String, receive: @escaping @Sendable (Data) throws -> Void
     ) async throws {
-        let all = PHAssetResource.assetResources(for: try Self.asset(assetID))
-        guard all.indices.contains(resource.index), all[resource.index].type.rawValue == resource.typeCode
-        else { throw SourceError.unreadable("This item changed during the backup.") }
-        try await ResourceStream(receive: receive).run(all[resource.index])
+        let found = try autoreleasepool {
+            let all = PHAssetResource.assetResources(for: try Self.asset(assetID))
+            guard all.indices.contains(resource.index), all[resource.index].type.rawValue == resource.typeCode
+            else { throw SourceError.unreadable("This item changed during the backup.") }
+            return all[resource.index]
+        }
+        try await ResourceStream(receive: receive).run(found)
     }
 
     // MARK: Deleting
@@ -112,8 +121,8 @@ struct PhotoLibrary: PhotoSource {
     }
 
     /// Asks iOS to delete. iOS always shows its own confirmation, once per call.
-    /// Gives up waiting after `limit`, because iOS has a bug where it never answers.
-    static func delete(_ ids: [String], limit: Duration = .seconds(600)) async -> DeletionOutcome {
+    /// Gives up waiting after `limit` seconds of the app running, because iOS has a bug where it never answers.
+    static func delete(_ ids: [String], limit: Int = 600) async -> DeletionOutcome {
         await withCheckedContinuation { continuation in
             let once = Once(continuation)
             PHPhotoLibrary.shared().performChanges({ @Sendable in
@@ -129,7 +138,8 @@ struct PhotoLibrary: PhotoSource {
                 }
             })
             Task.detached {
-                try? await Task.sleep(for: limit)
+                // Short naps, so that time spent suspended does not count.
+                for _ in 0..<limit { try? await Task.sleep(for: .seconds(1)) }
                 once.resume(.noResponse)
             }
         }
@@ -166,7 +176,7 @@ private final class ResourceStream: @unchecked Sendable {
     private var continuation: CheckedContinuation<Void, any Error>?
     private var request: PHAssetResourceDataRequestID?
     private var finished = false
-    private var lastActivity = Date()
+    private var quietTicks = 0
     private var timer: (any DispatchSourceTimer)?
 
     init(receive: @escaping @Sendable (Data) throws -> Void) { self.receive = receive }
@@ -185,8 +195,8 @@ private final class ResourceStream: @unchecked Sendable {
                 request = id
                 guard !finished else { return }
                 let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-                timer.schedule(deadline: .now() + 10, repeating: 10)
-                timer.setEventHandler { [weak self] in self?.checkForStall() }
+                timer.schedule(deadline: .now() + 1, repeating: 1)
+                timer.setEventHandler { [weak self] in self?.tick() }
                 self.timer = timer
                 timer.resume()
             }
@@ -196,19 +206,25 @@ private final class ResourceStream: @unchecked Sendable {
     private func deliver(_ data: Data) {
         let failure: (any Error)? = lock.withLock {
             guard !finished else { return nil }
-            lastActivity = Date()
             do {
                 try autoreleasepool { try receive(data) }
-                lastActivity = Date()
+                quietTicks = 0
                 return nil
             } catch { return error }
         }
         if let failure { end(failure, cancel: true) }
     }
 
-    private func checkForStall() {
-        let stalled = lock.withLock { !finished && Date().timeIntervalSince(lastActivity) > PhotoLibrary.stallLimit }
-        if stalled { end(SourceError.stalled, cancel: true) }
+    /// Counts ticks rather than reading the clock, so time spent suspended is not mistaken for a stall.
+    private func tick() {
+        let failure: (any Error)? = lock.withLock {
+            guard !finished else { return nil }
+            quietTicks += 1
+            if quietTicks > PhotoLibrary.stallLimit { return SourceError.stalled }
+            // An empty delivery lets the receiver stop the stream even while no data arrives.
+            do { try receive(Data()); return nil } catch { return error }
+        }
+        if let failure { end(failure, cancel: true) }
     }
 
     private func end(_ error: (any Error)?, cancel: Bool = false) {
