@@ -1,0 +1,551 @@
+import Foundation
+
+/// Lets the app stop a run from anywhere. The run ends cleanly after the current chunk of data.
+public final class StopSignal: Sendable {
+    private let flag = Locked(false)
+    public init() {}
+    public func stop() { flag.with { $0 = true } }
+    public var isStopped: Bool { flag.with { $0 } }
+    func check() throws { if isStopped { throw CancellationError() } }
+}
+
+public struct BackupProgress: Hashable, Sendable {
+    public enum Phase: Hashable, Sendable { case scanning, copying, checking }
+    public var phase: Phase
+    public var done: Int
+    public var total: Int
+    /// 0 to 1. Always rises while data is moving, even if the size estimate was too low.
+    public var fraction: Double
+    /// All data read or written so far, including checking.
+    public var bytesMoved: Int64
+
+    public init(phase: Phase, done: Int, total: Int, fraction: Double, bytesMoved: Int64 = 0) {
+        self.phase = phase
+        self.done = done
+        self.total = total
+        self.fraction = fraction
+        self.bytesMoved = bytesMoved
+    }
+}
+
+public typealias ProgressHandler = @Sendable (BackupProgress) -> Void
+
+public struct BackupReport: Hashable, Sendable {
+    public enum Stop: Hashable, Sendable { case driveFull, driveDisconnected, driveTrouble, stoppedByUser }
+    public struct Failure: Hashable, Sendable {
+        public var asset: String
+        public var name: String?
+        public var reason: String
+    }
+
+    /// Assets with at least one file newly written.
+    public var copied = 0
+    public var copiedBytes: Int64 = 0
+    /// Assets that turned out to be on the drive already, by comparing contents.
+    public var recognized = 0
+    /// Assets whose originals are only in iCloud.
+    public var notOnPhone: [String] = []
+    public var failures: [Failure] = []
+    /// Not reached because the run stopped early.
+    public var remaining = 0
+    /// nil when the run went all the way through.
+    public var stop: Stop?
+
+    public init() {}
+}
+
+public final class BackupEngine: Sendable {
+    private let source: any PhotoSource
+    private let drive: BackupDrive
+    private let calendar: Calendar
+    private var volume: any BackupVolume { drive.volume }
+
+    static let checkpointEvery = 50
+    static let checkpointBytes: Int64 = 1_000_000_000
+    static let maxTroubleInARow = 5
+
+    public init(source: any PhotoSource, drive: BackupDrive, calendar: Calendar = .current) {
+        self.source = source
+        self.drive = drive
+        self.calendar = calendar
+    }
+
+    // MARK: Planning
+
+    /// Works out what is new and how much space it needs. Writes nothing.
+    public func plan(stop: StopSignal = StopSignal(), progress: ProgressHandler = { _ in }) async throws -> BackupPlan {
+        let assets = try await source.assets().sorted {
+            ($0.captureDate ?? .distantPast, $0.id) < ($1.captureDate ?? .distantPast, $1.id)
+        }
+        var index = FolderIndex(volume: volume)
+        var new: [PlannedAsset] = [], known: [AssetSummary] = [], years: [Int: YearSummary] = [:]
+        var isEstimate = false
+
+        for (position, asset) in assets.enumerated() {
+            try stop.check()
+            if position % 100 == 0 {
+                progress(BackupProgress(phase: .scanning, done: position, total: assets.count,
+                                        fraction: Double(position) / Double(max(1, assets.count))))
+            }
+            let record = drive.record(for: asset.id)
+            let month = record?.month ?? CaptureMonth(date: asset.captureDate, calendar: calendar)
+            var year = years[month.year] ?? YearSummary(year: month.year, total: 0, new: 0, newBytes: 0)
+            year.total += 1
+
+            if let record, record.isComplete, record.matches(asset), try index.hasAllFiles(of: record) {
+                known.append(asset)
+            } else {
+                let size = try await newBytes(of: asset, month: month, index: &index)
+                isEstimate = isEstimate || size.isEstimate
+                new.append(PlannedAsset(summary: asset, month: month, bytes: size.bytes))
+                year.new += 1
+                year.newBytes += size.bytes
+            }
+            years[month.year] = year
+        }
+        return BackupPlan(new: new, alreadyBackedUp: known, years: years.values.sorted { $0.year > $1.year },
+                          freeBytes: try volume.freeBytes(), isEstimate: isEstimate)
+    }
+
+    private func newBytes(
+        of asset: AssetSummary, month: CaptureMonth, index: inout FolderIndex
+    ) async throws -> (bytes: Int64, isEstimate: Bool) {
+        guard source.reportsSizes, let files = try? await source.files(of: asset.id), !files.resources.isEmpty,
+              files.resources.allSatisfy({ $0.knownBytes != nil })
+        else { return (asset.roughBytes, true) }
+        let entries = try index.entries(month.folder)
+        var bytes: Int64 = 0
+        for (resource, name) in zip(files.resources, FileNaming.names(for: files.resources)) {
+            let size = resource.knownBytes ?? 0
+            let probablyThere = entries[FileNaming.key(name)]?.bytes == size
+            if !probablyThere { bytes += size }
+        }
+        return (bytes, false)
+    }
+
+    // MARK: Copying
+
+    public func run(
+        _ assets: [PlannedAsset], stop: StopSignal = StopSignal(), progress: @escaping ProgressHandler = { _ in }
+    ) async -> BackupReport {
+        var report = BackupReport()
+        var index = FolderIndex(volume: volume)
+        var trouble = 0, sinceCheckpoint = 0, bytesSinceCheckpoint: Int64 = 0
+        let meter = Meter(phase: .copying, sizes: assets.map(\.bytes), report: progress)
+
+        loop: for (position, asset) in assets.enumerated() {
+            meter.begin(position)
+            do {
+                try stop.check()
+                let flush = sinceCheckpoint + 1 >= Self.checkpointEvery || bytesSinceCheckpoint >= Self.checkpointBytes
+                let written = try await backUp(asset, index: &index, flush: flush, stop: stop, meter: meter)
+                trouble = 0
+                if let written {
+                    report.copied += 1
+                    report.copiedBytes += written
+                    bytesSinceCheckpoint += written
+                } else {
+                    report.recognized += 1
+                }
+                sinceCheckpoint += 1
+                if flush { sinceCheckpoint = 0; bytesSinceCheckpoint = 0 }
+            } catch SourceError.notOnPhone {
+                report.notOnPhone.append(asset.summary.id)
+            } catch is CancellationError {
+                report.stop = .stoppedByUser
+            } catch VolumeError.full {
+                report.stop = .driveFull
+            } catch let error as VolumeError {
+                if error == .disconnected || !drive.isStillConnected() {
+                    report.stop = .driveDisconnected
+                } else {
+                    // The folder may have changed under us, so look again next time.
+                    index = FolderIndex(volume: volume)
+                    report.failures.append(.init(asset: asset.summary.id, name: nil, reason: Self.explain(error)))
+                    if error != .fileTooLarge { trouble += 1 }
+                    if trouble >= Self.maxTroubleInARow { report.stop = .driveTrouble }
+                }
+            } catch let error as CopyMismatch {
+                report.failures.append(.init(asset: asset.summary.id, name: error.name,
+                                             reason: "The copy on the drive did not match the original."))
+                trouble += 1
+                if trouble >= Self.maxTroubleInARow { report.stop = .driveTrouble }
+            } catch {
+                report.failures.append(.init(asset: asset.summary.id, name: nil, reason: Self.explain(error)))
+            }
+            if report.stop != nil {
+                report.remaining = assets.count - position
+                break loop
+            }
+            meter.finish(position)
+        }
+
+        do { try drive.checkpoint() } catch {
+            if report.stop == nil { report.stop = error as? VolumeError == .full ? .driveFull : .driveDisconnected }
+        }
+        return report
+    }
+
+    private struct CopyMismatch: Error { var name: String }
+
+    /// Returns the bytes written, or nil when every file was already on the drive.
+    private func backUp(
+        _ planned: PlannedAsset, index: inout FolderIndex, flush: Bool, stop: StopSignal, meter: Meter
+    ) async throws -> Int64? {
+        let asset = planned.summary
+        let files = try await source.files(of: asset.id)
+        guard !files.resources.isEmpty else { throw SourceError.unreadable("Photos lists no files for this item.") }
+
+        let old = drive.record(for: asset.id)
+        let folder = planned.month.folder
+        let names = FileNaming.names(for: files.resources)
+        var placed = [FileRecord?](repeating: nil, count: files.resources.count)
+
+        // 1. Anything already on the drive with identical contents is reused.
+        for (i, resource) in files.resources.enumerated() {
+            let candidates = try existing(name: names[i], type: resource.typeCode, old: old,
+                                          asset: asset, folder: folder, index: &index)
+            guard !candidates.isEmpty else { continue }
+            let wanted = try await digest(of: resource, asset: asset.id, stop: stop, meter: meter)
+            for (path, entry) in candidates where entry.bytes == wanted.bytes {
+                if try onDrive(path, stop: stop, meter: meter) == wanted {
+                    placed[i] = Self.fileRecord(resource, path: path, digest: wanted)
+                    break
+                }
+            }
+        }
+
+        // 2. The rest get names that are free, sharing one number so related files stay together.
+        let missing = placed.indices.filter { placed[$0] == nil }
+        var written: Int64 = 0
+        var number = 1
+        func isFree(_ number: Int) throws -> Bool {
+            for i in missing {
+                let path = try Self.path(folder, FileNaming.numbered(names[i], number))
+                if try index.entry(at: path) != nil { return false }
+            }
+            return true
+        }
+        while try !isFree(number) { number += 1 }
+
+        // 3. Copy, read back, compare, and only then give the file its real name.
+        for i in missing {
+            let resource = files.resources[i]
+            let (partial, digest) = try await copy(resource, of: asset, name: names[i], stop: stop, meter: meter)
+            var path = try Self.path(folder, FileNaming.numbered(names[i], number))
+            var attempt = number
+            while true {
+                do {
+                    try volume.publish(partial, as: path)
+                    break
+                } catch VolumeError.nameTaken where attempt < number + 100 {
+                    attempt += 1
+                    path = try Self.path(folder, FileNaming.numbered(names[i], attempt))
+                } catch {
+                    partial.discard()
+                    throw error
+                }
+            }
+            try index.add(path, bytes: digest.bytes)
+            drive.markChecked(path, digest)
+            placed[i] = Self.fileRecord(resource, path: path, digest: digest)
+            written += digest.bytes
+        }
+
+        let record = AssetRecord(
+            asset: asset.id, month: planned.month, captureDate: asset.captureDate,
+            modificationDate: asset.modificationDate, adjustmentDate: asset.adjustmentDate,
+            signature: files.signature, isComplete: files.problem == nil, files: placed.compactMap { $0 },
+            savedAt: Date(), isFavorite: asset.isFavorite, latitude: asset.latitude, longitude: asset.longitude)
+        try drive.save(record, flush: flush)
+        return missing.isEmpty ? nil : written
+    }
+
+    /// Files that could be this one: where it was saved before, and same-named files in its month.
+    private func existing(
+        name: String, type: Int, old: AssetRecord?, asset: AssetSummary, folder: String, index: inout FolderIndex
+    ) throws -> [(DrivePath, DriveEntry)] {
+        var result: [(DrivePath, DriveEntry)] = []
+        for file in old?.files ?? [] where file.typeCode == type {
+            if let entry = try index.entry(at: file.path), entry.isFile { result.append((file.path, entry)) }
+        }
+        // A different time zone can move a photo taken near midnight into the neighbouring month.
+        var folders = [folder]
+        if let date = asset.captureDate {
+            for shift in [-26.0, 26.0] {
+                let near = CaptureMonth(date: date.addingTimeInterval(shift * 3600), calendar: calendar).folder
+                if !folders.contains(near) { folders.append(near) }
+            }
+        }
+        for folder in folders {
+            for entry in try index.entries(folder).values.sorted(by: { $0.name < $1.name })
+            where entry.isFile && FileNaming.isVariant(entry.name, of: name) {
+                if let path = DrivePath(folder + "/" + entry.name), !result.contains(where: { $0.0 == path }) {
+                    result.append((path, entry))
+                }
+            }
+        }
+        return result
+    }
+
+    private func copy(
+        _ resource: SourceResource, of asset: AssetSummary, name: String, stop: StopSignal, meter: Meter
+    ) async throws -> (any PartialFile, FileDigest) {
+        for attempt in 1...2 {
+            let partial = try volume.makePartial()
+            do {
+                let hasher = Locked(StreamHasher())
+                try await source.stream(resource, of: asset.id) { chunk in
+                    try stop.check()
+                    try partial.write(chunk)
+                    hasher.with { $0.update(chunk) }
+                    meter.moved(Int64(chunk.count))
+                }
+                try stop.check()
+                try partial.finish(date: asset.captureDate)
+                let original = hasher.with { $0.digest() }
+                let copy = try volume.digest(ofPartial: partial) {
+                    try stop.check()
+                    meter.moved($0)
+                }
+                if copy == original { return (partial, original) }
+                partial.discard()
+                if attempt == 2 { throw CopyMismatch(name: name) }
+            } catch {
+                partial.discard()
+                throw error
+            }
+        }
+        throw CopyMismatch(name: name)
+    }
+
+    private func digest(
+        of resource: SourceResource, asset: String, stop: StopSignal, meter: Meter?
+    ) async throws -> FileDigest {
+        let hasher = Locked(StreamHasher())
+        try await source.stream(resource, of: asset) { chunk in
+            try stop.check()
+            hasher.with { $0.update(chunk) }
+            meter?.moved(Int64(chunk.count))
+        }
+        return hasher.with { $0.digest() }
+    }
+
+    /// The contents of a file on the drive, read at most once while the drive stays open.
+    private func onDrive(_ path: DrivePath, stop: StopSignal, meter: Meter?) throws -> FileDigest {
+        if let known = drive.checkedDigest(path) { return known }
+        let digest = try volume.digest(of: path) {
+            try stop.check()
+            meter?.moved($0)
+        }
+        drive.markChecked(path, digest)
+        return digest
+    }
+
+    private static func fileRecord(_ resource: SourceResource, path: DrivePath, digest: FileDigest) -> FileRecord {
+        FileRecord(path: path, bytes: digest.bytes, sha256: digest.sha256, typeCode: resource.typeCode,
+                   role: resource.role, originalName: resource.filename)
+    }
+
+    private static func path(_ folder: String, _ name: String) throws -> DrivePath {
+        guard let path = DrivePath(folder + "/" + name) else { throw SourceError.unreadable("Unusable file name.") }
+        return path
+    }
+
+    static func explain(_ error: any Error) -> String {
+        switch error {
+        case VolumeError.fileTooLarge:
+            "This file is too large for the drive's format (FAT32 allows up to 4 GB). Use a drive formatted as exFAT."
+        case VolumeError.notAFolder(let name): "A file named \(name) is in the way of a folder."
+        case VolumeError.nameTaken: "Another file already has this name."
+        case VolumeError.io(let code, let action): "The drive reported a problem (could not \(action), code \(code))."
+        case SourceError.assetMissing: "This item was removed from Photos during the backup."
+        case SourceError.stalled: "Photos stopped responding while reading this item."
+        case SourceError.unreadable(let text): text
+        default: "Photos could not read this item (\(error.localizedDescription))."
+        }
+    }
+
+    // MARK: Deciding what may be removed from the phone
+
+    /// Finds photos that can be deleted from the phone because a proven copy is on this drive now.
+    /// Deletes nothing.
+    public func reviewDeletion(
+        years: Set<Int>? = nil, stop: StopSignal = StopSignal(), progress: @escaping ProgressHandler = { _ in }
+    ) async throws -> DeletionReview {
+        guard drive.isStillConnected() else { throw VolumeError.disconnected }
+        let all = try await source.assets()
+        let candidates = all.filter { asset in
+            guard let years else { return true }
+            let month = drive.record(for: asset.id)?.month ?? CaptureMonth(date: asset.captureDate, calendar: calendar)
+            return years.contains(month.year)
+        }
+        var review = DeletionReview()
+        var ready: [String: DeletionReview.Item] = [:]
+        var order: [String] = []
+        let meter = Meter(phase: .checking,
+                          sizes: candidates.map { drive.record(for: $0.id)?.bytes ?? 0 }, report: progress)
+
+        for (position, asset) in candidates.enumerated() {
+            try stop.check()
+            meter.begin(position)
+            if let reason = try await reasonToKeep(asset, stop: stop, meter: meter) {
+                review.kept[reason, default: 0] += 1
+            } else {
+                ready[asset.id] = .init(summary: asset, bytes: drive.record(for: asset.id)?.bytes ?? 0)
+                order.append(asset.id)
+            }
+            meter.finish(position)
+        }
+
+        // Deleting one frame of a burst might take the others with it, so it is all or nothing.
+        for asset in Self.brokenBursts(all: all, ready: Set(order)) {
+            if ready.removeValue(forKey: asset) != nil { review.kept[.partOfKeptBurst, default: 0] += 1 }
+        }
+        review.ready = order.compactMap { ready[$0] }
+        return review
+    }
+
+    /// The last check, right before asking iOS to delete. Returns only what is still safe.
+    public func confirmDeletion(_ items: [DeletionReview.Item]) async throws -> [DeletionReview.Item] {
+        guard drive.isStillConnected() else { throw VolumeError.disconnected }
+        let all = try await source.assets()
+        let now = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var index = FolderIndex(volume: volume)
+        var safe: [DeletionReview.Item] = []
+        for item in items {
+            guard let asset = now[item.summary.id], !asset.isFavorite, asset.canDelete,
+                  AssetRecord.same(asset.modificationDate, item.summary.modificationDate),
+                  AssetRecord.same(asset.adjustmentDate, item.summary.adjustmentDate),
+                  let record = drive.record(for: asset.id), try index.hasAllFiles(of: record),
+                  record.files.allSatisfy({ drive.wasChecked($0.path) })
+            else { continue }
+            safe.append(item)
+        }
+        let broken = Self.brokenBursts(all: all, ready: Set(safe.map(\.summary.id)))
+        return safe.filter { !broken.contains($0.summary.id) }
+    }
+
+    private func reasonToKeep(_ asset: AssetSummary, stop: StopSignal, meter: Meter) async throws -> KeepReason? {
+        if asset.isFavorite { return .favorite }
+        if !asset.canDelete { return .protectedByPhotos }
+        guard let record = drive.record(for: asset.id), !record.files.isEmpty else { return .notBackedUp }
+        guard record.isComplete else { return .incomplete }
+        guard record.matches(asset) else { return .changedSinceBackup }
+
+        let files: AssetFiles
+        do { files = try await source.files(of: asset.id) } catch { return .unreadable }
+        guard files.problem == nil, !files.resources.isEmpty else { return .incomplete }
+        guard files.signature == record.signature, files.resources.count == record.files.count
+        else { return .changedSinceBackup }
+        // iOS has a bug where deleting RAW photos can hang and block every later deletion.
+        if files.resources.contains(where: \.isRAW) { return .raw }
+
+        // Photos touched this item since the backup, so prove the contents are still the same.
+        if !record.isUntouched(asset) {
+            var current: [String] = []
+            for resource in files.resources {
+                do {
+                    let digest = try await digest(of: resource, asset: asset.id, stop: stop, meter: meter)
+                    current.append("\(resource.typeCode):\(digest.sha256)")
+                } catch let error as CancellationError { throw error } catch { return .unreadable }
+            }
+            guard current.sorted() == record.files.map({ "\($0.typeCode):\($0.sha256)" }).sorted()
+            else { return .changedSinceBackup }
+        }
+
+        for file in record.files {
+            guard let entry = try volume.entry(at: file.path), entry.isFile, entry.bytes == file.bytes
+            else { return .missingFromDrive }
+            do {
+                guard try onDrive(file.path, stop: stop, meter: meter) == file.digest else { return .damagedOnDrive }
+            } catch VolumeError.io { return .damagedOnDrive }
+        }
+        return nil
+    }
+
+    private static func brokenBursts(all: [AssetSummary], ready: Set<String>) -> Set<String> {
+        var broken = Set<String>()
+        for (burst, frames) in Dictionary(grouping: all, by: \.burstID) where burst != nil {
+            if !frames.allSatisfy({ ready.contains($0.id) }) { broken.formUnion(frames.map(\.id)) }
+        }
+        return broken
+    }
+}
+
+public enum KeepReason: String, Hashable, Sendable, CaseIterable {
+    case favorite, notBackedUp, changedSinceBackup, incomplete, unreadable
+    case missingFromDrive, damagedOnDrive, raw, partOfKeptBurst, protectedByPhotos
+}
+
+public struct DeletionReview: Sendable {
+    public struct Item: Hashable, Sendable {
+        public var summary: AssetSummary
+        public var bytes: Int64
+    }
+
+    public var ready: [Item] = []
+    public var kept: [KeepReason: Int] = [:]
+    public var readyBytes: Int64 { ready.reduce(0) { $0 + $1.bytes } }
+}
+
+/// Turns moved bytes into steady progress. Each asset counts for its expected size, twice, because
+/// every byte is copied and then read back.
+final class Meter: Sendable {
+    private struct State {
+        var position = 0
+        var weightBefore = 0.0
+        var movedInAsset = 0.0
+        var movedTotal: Int64 = 0
+        var lastReport: Int64 = 0
+    }
+
+    private let phase: BackupProgress.Phase
+    private let weights: [Double]
+    private let totalWeight: Double
+    private let report: ProgressHandler
+    private let state = Locked(State())
+
+    init(phase: BackupProgress.Phase, sizes: [Int64], report: @escaping ProgressHandler) {
+        self.phase = phase
+        // A small floor lets tiny or unknown items count too.
+        weights = sizes.map { Double(max($0, 50_000)) * 2 }
+        totalWeight = max(1, weights.reduce(0, +))
+        self.report = report
+    }
+
+    func begin(_ position: Int) { state.with { $0.position = position; $0.movedInAsset = 0 } }
+
+    func moved(_ bytes: Int64) {
+        let update: BackupProgress? = state.with {
+            $0.movedInAsset += Double(bytes)
+            $0.movedTotal += bytes
+            guard $0.movedTotal - $0.lastReport >= 1_000_000 else { return nil }
+            $0.lastReport = $0.movedTotal
+            return progress($0)
+        }
+        if let update { report(update) }
+    }
+
+    func finish(_ position: Int) {
+        let update = state.with { state -> BackupProgress in
+            state.weightBefore += weights[position]
+            state.movedInAsset = 0
+            state.position = position + 1
+            return progress(state)
+        }
+        report(update)
+    }
+
+    private func progress(_ state: State) -> BackupProgress {
+        var inside = 0.0
+        if state.position < weights.count, state.movedInAsset > 0 {
+            let share = state.movedInAsset / weights[state.position]
+            // Past 90% of the estimate, approach the end without reaching it.
+            inside = weights[state.position] * (share < 0.9 ? share : 1 - 0.1 * exp(-(share - 0.9) * 10))
+        }
+        return BackupProgress(phase: phase, done: state.position, total: weights.count,
+                              fraction: min(1, (state.weightBefore + inside) / totalWeight),
+                              bytesMoved: state.movedTotal)
+    }
+}

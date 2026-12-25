@@ -1,0 +1,305 @@
+import BackupCore
+import Photos
+import SwiftUI
+
+func size(_ bytes: Int64) -> String { bytes.formatted(.byteCount(style: .file)) }
+
+struct HomeView: View {
+    @Environment(AppModel.self) private var model
+    @State private var isPicking = false
+    @State private var isChoosingYears = false
+    @State private var isFreeingSpace = false
+    @State private var isDimmed = false
+
+    var body: some View {
+        @Bindable var model = model
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 20) {
+                    if !model.hasPhotoAccess {
+                        photoAccess
+                    } else if case .backingUp(let progress) = model.activity {
+                        RunningCard(progress: progress, isDimmed: $isDimmed)
+                    } else if model.drive == nil {
+                        if let report = model.report { ReportCard(report: report) }
+                        connect
+                    } else {
+                        ready
+                    }
+                }
+                .padding()
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
+            }
+            .navigationTitle("Photo Backup")
+            .toolbar {
+                NavigationLink { DiagnosticsView() } label: { Label("Diagnostics", systemImage: "stethoscope") }
+            }
+            .fileImporter(isPresented: $isPicking, allowedContentTypes: [.folder]) { result in
+                Task { await model.pick(result) }
+            }
+            .sheet(isPresented: $isChoosingYears) { YearPicker() }
+            .sheet(isPresented: $isFreeingSpace) { FreeSpaceView() }
+            .alert("Something went wrong", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
+                Button("OK") {}
+            } message: { Text(model.alert ?? "") }
+        }
+        .overlay { if isDimmed, model.isBusy { DimScreen(isDimmed: $isDimmed) } }
+    }
+
+    // MARK: Before a drive is ready
+
+    private var photoAccess: some View {
+        Card(icon: "photo.on.rectangle.angled", title: "Allow access to all photos") {
+            Text(model.photoAccess == .limited
+                 ? "You have shared only some photos, so a backup would miss the rest. Choose Full Access in Settings."
+                 : "The app copies your photos to your own drive. It has no internet features and sends nothing anywhere.")
+            if model.photoAccess == .notDetermined {
+                BigButton("Continue") { Task { await model.requestPhotoAccess() } }
+            } else {
+                BigButton("Open Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }
+            }
+        }
+    }
+
+    private var connect: some View {
+        Card(icon: "externaldrive.badge.plus", title: "Plug in your drive") {
+            Text(DriveAccess.hasPickedBefore
+                 ? "It is recognised automatically when iOS allows it. If nothing happens within a few seconds, choose the drive again."
+                 : "Connect it to the USB-C port, then choose the drive or a folder on it. The app makes its own Photo Backup folder there and leaves everything else alone.")
+            BigButton("Choose Drive") { isPicking = true }
+        }
+    }
+
+    // MARK: Drive ready
+
+    @ViewBuilder private var ready: some View {
+        if let report = model.report { ReportCard(report: report) }
+        if let deletion = model.deletion { DeletionCard(result: deletion) }
+
+        if let plan = model.plan {
+            planCard(plan)
+            if !plan.alreadyBackedUp.isEmpty {
+                Card(icon: "iphone.gen3", title: "Free up space on iPhone") {
+                    Text("Remove photos that are safely on the drive. Favourites always stay.")
+                    Button("Review What Can Be Removed") { isFreeingSpace = true }
+                        .buttonStyle(.bordered).controlSize(.large)
+                        .accessibilityIdentifier("freeSpace")
+                }
+            }
+        } else {
+            Card(icon: "magnifyingglass", title: "Looking for new photos") {
+                if case .scanning(let progress?) = model.activity {
+                    ProgressView(value: progress.fraction)
+                    Text("\(progress.done) of \(progress.total)").foregroundStyle(.secondary).monospacedDigit()
+                } else {
+                    ProgressView()
+                }
+            }
+        }
+        Button("Use Another Drive") { isPicking = true }.disabled(model.isBusy)
+    }
+
+    @ViewBuilder private func planCard(_ plan: BackupPlan) -> some View {
+        let verdict = plan.verdict(for: .everything)
+        let about = plan.isEstimate ? "about " : ""
+        if plan.new.isEmpty {
+            Card(icon: "checkmark.circle.fill", title: "Everything is backed up", tint: .green) {
+                Text("\(plan.alreadyBackedUp.count) items are on \(model.drive?.name ?? "the drive").")
+                    .accessibilityIdentifier("allBackedUp")
+            }
+        } else {
+            Card(icon: "externaldrive.fill", title: "\(plan.new.count) new items") {
+                Text("Needs \(about)\(size(plan.newBytes)). \(plan.freeBytes.map { "The drive has \(size($0)) free." } ?? "")")
+                switch verdict {
+                case .tooLarge(let missing):
+                    Label("This backup is too large for the drive by \(about)\(size(missing)).", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    BigButton("Choose Years") { isChoosingYears = true }
+                    let some = plan.selection(plan.fittingScope)
+                    if !some.isEmpty {
+                        Button("Back Up What Fits (\(some.count) oldest)") { model.backUp(plan.fittingScope) }
+                            .buttonStyle(.bordered).controlSize(.large)
+                    }
+                    Button("Try Everything Anyway") { model.backUp(.everything) }
+                default:
+                    if verdict == .tight {
+                        Label("It might not fit. If the drive fills up, the backup stops and keeps what was copied.",
+                              systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                    }
+                    BigButton("Back Up Now") { model.backUp(.everything) }
+                    if plan.years.filter({ $0.new > 0 }).count > 1 {
+                        Button("Choose Years") { isChoosingYears = true }
+                    }
+                }
+            }
+            .disabled(model.isBusy)
+        }
+    }
+}
+
+struct YearPicker: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var chosen: Set<Int> = []
+
+    var body: some View {
+        NavigationStack {
+            List(model.plan?.years.filter { $0.new > 0 } ?? []) { year in
+                Button {
+                    if chosen.remove(year.year) == nil { chosen.insert(year.year) }
+                } label: {
+                    HStack {
+                        Image(systemName: chosen.contains(year.year) ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(.tint)
+                        VStack(alignment: .leading) {
+                            Text(yearName(year.year)).font(.headline)
+                            Text("\(year.new) new, \(size(year.newBytes))").foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if case .tooLarge = model.plan?.verdict(bytes: year.newBytes) {
+                            Text("Too large").font(.footnote).foregroundStyle(.orange)
+                        }
+                    }
+                }
+                .foregroundStyle(.primary)
+                .accessibilityAddTraits(chosen.contains(year.year) ? .isSelected : [])
+            }
+            .navigationTitle("Choose Years")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+            .safeAreaInset(edge: .bottom) {
+                if let plan = model.plan, !chosen.isEmpty {
+                    let bytes = plan.selection(.years(chosen)).reduce(Int64(0)) { $0 + $1.bytes }
+                    VStack(spacing: 8) {
+                        if case .tooLarge(let missing) = plan.verdict(bytes: bytes) {
+                            Text("Too large by \(size(missing))").foregroundStyle(.orange)
+                        }
+                        BigButton("Back Up \(size(bytes))") { model.backUp(.years(chosen)); dismiss() }
+                    }
+                    .padding().background(.bar)
+                }
+            }
+        }
+    }
+}
+
+func yearName(_ year: Int) -> String { year == 0 ? "Unknown date" : String(year) }
+
+private struct RunningCard: View {
+    @Environment(AppModel.self) private var model
+    let progress: BackupProgress
+    @Binding var isDimmed: Bool
+
+    var body: some View {
+        Card(icon: "arrow.right.circle", title: "Backing up") {
+            ProgressView(value: progress.fraction)
+            Text("\(progress.done) of \(progress.total) items").monospacedDigit().foregroundStyle(.secondary)
+            switch model.background {
+            case .waiting: Text("Keep the app open for a moment.")
+            case .granted: Text("You can use other apps now. For a long backup, connect power and leave this screen open.")
+            case .unavailable: Text("Keep this screen open. iOS is not letting this backup run in the background.")
+            }
+            Button("Dim Screen") { isDimmed = true }.buttonStyle(.bordered).controlSize(.large)
+            Button("Stop", role: .destructive) { model.stopWork() }
+        }
+    }
+}
+
+/// A black screen for long backups. The app stays in front, which is the most reliable way to finish.
+private struct DimScreen: View {
+    @Environment(AppModel.self) private var model
+    @Binding var isDimmed: Bool
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if case .backingUp(let progress) = model.activity {
+                VStack(spacing: 8) {
+                    Text(progress.fraction.formatted(.percent.precision(.fractionLength(0)))).font(.largeTitle).monospacedDigit()
+                    Text("Tap to return. Do not lock the iPhone.")
+                }
+                .foregroundStyle(.white.opacity(0.35))
+            }
+        }
+        .contentShape(.rect)
+        .onTapGesture { isDimmed = false }
+        .accessibilityAddTraits(.isButton)
+        .statusBarHidden()
+        .persistentSystemOverlays(.hidden)
+    }
+}
+
+private struct ReportCard: View {
+    let report: BackupReport
+
+    private var title: String {
+        switch report.stop {
+        case nil: report.failures.isEmpty && report.notOnPhone.isEmpty ? "Backup complete" : "Backup finished, with gaps"
+        case .stoppedByUser: "Backup paused"
+        case .driveFull: "The drive is full"
+        case .driveDisconnected: "The drive was disconnected"
+        case .driveTrouble: "The drive is not working properly"
+        }
+    }
+
+    var body: some View {
+        let good = report.stop == nil && report.failures.isEmpty && report.notOnPhone.isEmpty
+        Card(icon: good ? "checkmark.seal.fill" : "exclamationmark.circle", title: title, tint: good ? .green : .orange) {
+            Text("\(report.copied) copied and verified, \(size(report.copiedBytes)).").accessibilityIdentifier("copied")
+            if report.recognized > 0 { Text("\(report.recognized) were already on the drive.") }
+            if report.remaining > 0 { Text("\(report.remaining) left. The next backup continues from here.") }
+            if !report.notOnPhone.isEmpty {
+                Text("\(report.notOnPhone.count) have their originals only in iCloud, so they were not backed up. To include them, choose Download and Keep Originals in Settings > Photos and wait for the download.")
+            }
+            if !report.failures.isEmpty {
+                DisclosureGroup("\(report.failures.count) could not be copied") {
+                    ForEach(Dictionary(grouping: report.failures, by: \.reason).sorted { $0.value.count > $1.value.count }, id: \.key) {
+                        Text("\($0.value.count): \($0.key)").frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            Text("Photos in a locked Hidden album are not included. iOS hides them from apps.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: Building blocks
+
+struct Card<Content: View>: View {
+    let icon: String
+    let title: String
+    var tint: Color = .accentColor
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: icon).font(.system(size: 40)).foregroundStyle(tint).accessibilityHidden(true)
+            Text(title).font(.title2.bold())
+            content
+        }
+        .multilineTextAlignment(.center)
+        .padding(20)
+        .frame(maxWidth: .infinity)
+        .background(.fill.quaternary, in: .rect(cornerRadius: 24))
+    }
+}
+
+struct BigButton: View {
+    let title: String
+    let action: () -> Void
+
+    init(_ title: String, action: @escaping () -> Void) {
+        self.title = title
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) { Text(title).font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6) }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+    }
+}

@@ -1,0 +1,56 @@
+name: PhotoBackup
+options:
+  deploymentTarget: { iOS: "26.0" }
+  createIntermediateGroups: true
+  groupSortPosition: top
+packages:
+  BackupCore: { path: Core }
+settings:
+  base:
+    # The name under the icon. Change it here and nowhere else.
+    APP_DISPLAY_NAME: Shoebox
+    # Permanent once the first build has been uploaded to Apple.
+    APP_BUNDLE_ID: com.example.photobackup
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+targets:
+  PhotoBackup:
+    type: application
+    platform: iOS
+    sources: [App/Sources, App/Resources]
+    dependencies: [{ package: BackupCore }]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+    info:
+      path: App/Generated/Info.plist
+      properties:
+        CFBundleDisplayName: $(APP_DISPLAY_NAME)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UIApplicationSceneManifest: { UIApplicationSupportsMultipleScenes: false }
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortraitUpsideDown]
+        ITSAppUsesNonExemptEncryption: false
+        NSPhotoLibraryUsageDescription: Your photos are copied to the drive you choose, and removed from this iPhone only when you ask. Nothing is sent over the internet.
+        BGTaskSchedulerPermittedIdentifiers: [$(PRODUCT_BUNDLE_IDENTIFIER).backup.*]
+  UITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies: [{ target: PhotoBackup }]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).uitests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  PhotoBackup:
+    build: { targets: { PhotoBackup: all, UITests: [test] } }
+    test: { targets: [UITests] }
+    archive: { config: Release }
