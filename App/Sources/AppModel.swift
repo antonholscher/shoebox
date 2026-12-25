@@ -334,8 +334,8 @@ final class AppModel {
         do {
             let report: ProgressHandler = { [weak self] progress in
                 Task { @MainActor in
-                    guard let self, case .checking = activity else { return }
-                    activity = .checking(progress)
+                    guard let self, case .checking = self.activity else { return }
+                    self.activity = .checking(progress)
                     self.lease?.update(fraction: progress.fraction, moved: progress.bytesMoved, subtitle: "\(progress.done) of \(progress.total)")
                 }
             }
