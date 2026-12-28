@@ -49,6 +49,8 @@ public protocol BackupVolume: Sendable {
     /// An empty list when the folder does not exist.
     func list(_ folder: String) throws -> [DriveEntry]
     func read(_ path: DrivePath) throws -> Data?
+    /// Reads a file piece by piece. Each piece is only valid until `body` returns.
+    func read(_ path: DrivePath, _ body: (Data) throws -> Void) throws
     /// Reads the file back from the drive, avoiding the system's cache where possible.
     func digest(of path: DrivePath, progress: (Int64) throws -> Void) throws -> FileDigest
     func digest(ofPartial partial: any PartialFile, progress: (Int64) throws -> Void) throws -> FileDigest

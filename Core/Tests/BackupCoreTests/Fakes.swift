@@ -107,6 +107,7 @@ final class FaultyVolume: BackupVolume, @unchecked Sendable {
     func entry(at path: DrivePath) throws -> DriveEntry? { try alive(); return try disk.entry(at: path) }
     func list(_ folder: String) throws -> [DriveEntry] { try alive(); return try disk.list(folder) }
     func read(_ path: DrivePath) throws -> Data? { try alive(); return try disk.read(path) }
+    func read(_ path: DrivePath, _ body: (Data) throws -> Void) throws { try alive(); try disk.read(path, body) }
     func digest(of path: DrivePath, progress: (Int64) throws -> Void) throws -> FileDigest {
         try alive(); fileReads += 1
         return try disk.digest(of: path, progress: progress)

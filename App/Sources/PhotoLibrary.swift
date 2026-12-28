@@ -1,4 +1,5 @@
 import BackupCore
+import CoreLocation
 import Foundation
 import Photos
 import Synchronization
@@ -200,6 +201,78 @@ struct PhotoLibrary: PhotoSource {
         for index in 0..<found.count { result.insert(found.object(at: index).localIdentifier) }
         return result
     }
+
+    // MARK: Putting back
+
+    enum AddError: Error { case noRoom, refused }
+
+    /// Adds an item from the drive to the library, with its date, place and favourite mark, and returns
+    /// its new identifier. Every file is copied to the phone and checked before Photos gets it.
+    static func add(_ item: GalleryItem, from drive: ConnectedDrive) async throws -> String {
+        defer { withExtendedLifetime(drive) {} }
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("Putting back", isDirectory: true)
+        // Only one item is put back at a time, so anything here is left over from a crash.
+        try? manager.removeItem(at: root)
+        defer { try? manager.removeItem(at: root) }
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        // Photos makes its own copy, so for a moment there are two.
+        let room = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+        if let room, room < item.bytes * 2 + 100_000_000 { throw AddError.noRoom }
+
+        // Everything first, so that an edit can still be undone. If Photos refuses, what is shown.
+        let everything = item.files.compactMap { file in PHAssetResourceType(rawValue: file.typeCode).map { (file, $0) } }
+        var visible: [(FileRecord, PHAssetResourceType)] = [(item.file, item.isVideo ? .video : .photo)]
+        if let motion = item.motion { visible.append((motion, .pairedVideo)) }
+        var urls: [DrivePath: URL] = [:]
+        for (file, _) in everything + visible where urls[file.path] == nil {
+            let url = root.appendingPathComponent(FileNaming.join("\(urls.count)", FileNaming.split(file.path.name).ext))
+            try drive.backup.copyOut(file, to: url)
+            urls[file.path] = url
+        }
+        if everything.count == item.files.count,
+           PHAssetCreationRequest.supportsAssetResourceTypes(everything.map { NSNumber(value: $0.1.rawValue) }) {
+            do { return try await create(item, everything, urls) } catch {
+                Diagnostics.log("Photos refused the full set \(everything.map(\.1.rawValue).sorted()): \(Diagnostics.code(error))")
+            }
+        }
+        return try await create(item, visible, urls)
+    }
+
+    private static func create(
+        _ item: GalleryItem, _ files: [(FileRecord, PHAssetResourceType)], _ urls: [DrivePath: URL]
+    ) async throws -> String {
+        let main = item.files.first { $0.role == .original }?.originalName ?? item.file.path.name
+        let parts = files.compactMap { file, type in
+            urls[file.path].map { (url: $0, type: type, name: FileNaming.join(FileNaming.split(main).stem, FileNaming.split(file.path.name).ext)) }
+        }
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, any Error>) in
+            let result = NewID()
+            PHPhotoLibrary.shared().performChanges({ @Sendable in
+                let request = PHAssetCreationRequest.forAsset()
+                for part in parts {
+                    let options = PHAssetResourceCreationOptions()
+                    options.originalFilename = part.name
+                    options.shouldMoveFile = false
+                    request.addResource(with: part.type, fileURL: part.url, options: options)
+                }
+                request.creationDate = item.date
+                request.isFavorite = item.isFavorite
+                if let latitude = item.latitude, let longitude = item.longitude {
+                    request.location = CLLocation(latitude: latitude, longitude: longitude)
+                }
+                result.value.withLock { $0 = request.placeholderForCreatedAsset?.localIdentifier }
+            }, completionHandler: { @Sendable success, error in
+                if success, let id = result.value.withLock({ $0 }) { continuation.resume(returning: id) } else {
+                    continuation.resume(throwing: error ?? AddError.refused)
+                }
+            })
+        }
+    }
+}
+
+private final class NewID: Sendable {
+    let value = Mutex<String?>(nil)
 }
 
 private final class Once<Value: Sendable>: @unchecked Sendable {

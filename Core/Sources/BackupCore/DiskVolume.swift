@@ -123,6 +123,10 @@ public final class DiskVolume: BackupVolume {
         return data
     }
 
+    public func read(_ path: DrivePath, _ body: (Data) throws -> Void) throws {
+        try readBytes(full(path), bypassCache: false, body)
+    }
+
     // MARK: Verifying
 
     public func digest(of path: DrivePath, progress: (Int64) throws -> Void) throws -> FileDigest {

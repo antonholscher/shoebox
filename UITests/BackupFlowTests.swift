@@ -59,6 +59,35 @@ final class BackupFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Nothing new to back up"].waitForExistence(timeout: 120), app.debugDescription)
         XCTAssertTrue(app.staticTexts["The backup holds \(count) items in total."].exists, app.debugDescription)
         snapshot("6-relaunch")
+
+        // Browse the drive and put one of the removed photos back.
+        app.tabBars.buttons["Memories"].tapWhenReady()
+        XCTAssertTrue(app.staticTexts["thisDay"].waitForExistence(timeout: 30), app.debugDescription)
+        sleep(3)
+        snapshot("7-memories")
+        app.scrollTo(app.buttons["2023, 1 item"]).tap()
+        let photo = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Photo'")).firstMatch
+        XCTAssertTrue(photo.waitForExistence(timeout: 10), app.debugDescription)
+        sleep(2)
+        snapshot("8-year")
+        photo.tap()
+        let save = app.buttons["Save to iPhone"]
+        XCTAssertTrue(save.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.images.matching(NSPredicate(format: "label BEGINSWITH 'Photo'")).firstMatch.waitForExistence(timeout: 20), app.debugDescription)
+        snapshot("9-photo")
+        save.tap()
+        XCTAssertTrue(app.staticTexts["Saved to iPhone"].waitForExistence(timeout: 60), app.debugDescription)
+        snapshot("10-saved")
+        app.buttons["Close"].tap()
+
+        // What was put back must be exactly what is on the drive: the backup recognises it and copies nothing.
+        app.tabBars.buttons["Backup"].tapWhenReady()
+        XCTAssertTrue(app.staticTexts["1 new item"].waitForExistence(timeout: 60), app.debugDescription)
+        app.buttons["Back Up Now"].tapWhenReady()
+        XCTAssertTrue(app.staticTexts["1 was already on the drive."].waitForExistence(timeout: 60), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["allBackedUp"].waitForExistence(timeout: 60), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["The backup holds \(count) items in total."].exists, app.debugDescription)
+        snapshot("11-recognised")
     }
 
     private func answer(_ titles: [String]) {

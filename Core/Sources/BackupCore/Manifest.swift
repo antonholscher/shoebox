@@ -120,6 +120,8 @@ public final class BackupDrive: @unchecked Sendable {
 
     public func record(for assetID: String) -> AssetRecord? { state.with { $0.records[assetID] } }
     public var recordCount: Int { state.with { $0.records.count } }
+    /// How many different photos and videos there are. After a phone is restored, one can have several records.
+    public var itemCount: Int { Set(records.compactMap { $0.files.first?.path }).count }
     public var records: [AssetRecord] { state.with { Array($0.records.values) } }
 
     func save(_ record: AssetRecord, flush: Bool) throws {

@@ -9,13 +9,11 @@ func size(_ bytes: Int64) -> String { bytes.formatted(.byteCount(style: .file)) 
 
 struct HomeView: View {
     @Environment(AppModel.self) private var model
-    @State private var isPicking = false
     @State private var isChoosingYears = false
     @State private var isFreeingSpace = false
     @State private var isDimmed = false
 
     var body: some View {
-        @Bindable var model = model
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
@@ -41,14 +39,9 @@ struct HomeView: View {
             .toolbar {
                 NavigationLink { DiagnosticsView() } label: { Label("Diagnostics", systemImage: "stethoscope") }
             }
-            .fileImporter(isPresented: $isPicking, allowedContentTypes: [.folder]) { result in
-                Task { await model.pick(result) }
-            }
             .sheet(isPresented: $isChoosingYears) { YearPicker() }
             .sheet(isPresented: $isFreeingSpace, onDismiss: model.clearReview) { FreeSpaceView() }
-            .alert("Something went wrong", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
-                Button("OK") {}
-            } message: { Text(model.alert ?? "") }
+            .toolbarVisibility(isDimmed && isBackingUp ? .hidden : .automatic, for: .tabBar)
         }
         .accessibilityHidden(isDimmed && isBackingUp)
         .overlay { if isDimmed, isBackingUp { DimScreen(isDimmed: $isDimmed) } }
@@ -89,7 +82,7 @@ struct HomeView: View {
             Text(DriveAccess.hasPickedBefore
                  ? "It is recognised automatically when iOS allows it. If nothing happens within a few seconds, choose the drive again."
                  : "Connect it to the USB-C port, then choose the drive or a folder on it. The app makes its own Photo Backup folder there and leaves everything else alone.")
-            if model.activity == .opening { ProgressView() } else { BigButton("Choose Drive") { isPicking = true } }
+            if model.activity == .opening { ProgressView() } else { BigButton("Choose Drive") { model.isPicking = true } }
         }
     }
 
@@ -125,7 +118,7 @@ struct HomeView: View {
         if model.plan != nil {
             Button("Check Again") { Task { await model.scanIfPossible() } }.disabled(model.isBusy)
         }
-        Button("Use Another Drive") { isPicking = true }.disabled(model.isBusy && !isScanning)
+        Button("Use Another Drive") { model.isPicking = true }.disabled(model.isBusy && !isScanning)
     }
 
     @ViewBuilder private func planCard(_ plan: BackupPlan) -> some View {
@@ -138,11 +131,11 @@ struct HomeView: View {
                     Text("\(known) items on this iPhone are also on \(model.drive?.name ?? "the drive").")
                         .accessibilityIdentifier("allBackedUp")
                 }
-                Text("The backup holds \(model.drive?.backup.recordCount ?? 0) items in total.").foregroundStyle(.secondary)
+                Text("The backup holds \(model.itemsOnDrive) items in total.").foregroundStyle(.secondary)
                 incompleteNote(plan)
             }
         } else {
-            Card(icon: "externaldrive.fill", title: "\(plan.new.count) new items") {
+            Card(icon: "externaldrive.fill", title: plan.new.count == 1 ? "1 new item" : "\(plan.new.count) new items") {
                 Text("Needs \(about)\(size(plan.newBytes)). \(plan.freeBytes.map { "The drive has \(size($0)) free." } ?? "")")
                 switch verdict {
                 case .tooLarge(let missing):
@@ -313,7 +306,7 @@ private struct ReportCard: View {
                 Text("iOS ended it while the app was in the background. Start the backup again to continue.")
             }
             if report.stop == .photosNotResponding { Text("Close the app completely and open it again, or restart the iPhone. Then start the backup again.") }
-            if report.recognized > 0 { Text("\(report.recognized) were already on the drive.") }
+            if report.recognized > 0 { Text(report.recognized == 1 ? "1 was already on the drive." : "\(report.recognized) were already on the drive.") }
             if report.remaining > 0 {
                 Text(report.stop == .reachedLimit ? "\(report.remaining) did not fit." : "\(report.remaining) left. The next backup continues from here.")
             }

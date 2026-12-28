@@ -10,6 +10,7 @@ Your memories, on a drive you own. An iPhone app that copies your photos and vid
 2. It compares the phone with the drive and says how much is new and whether it fits. If not, choose years, back up what fits, or use another drive.
 3. Tap **Back Up Now**. Each file is copied, read back, compared by SHA-256, and only then given its name.
 4. Optionally, tap **Review What Can Be Removed**. Every copy is read again first and compared with the photo on the phone. Favourites always stay. iOS asks for confirmation.
+5. The **Memories** tab shows what is on the drive: this day in earlier years, favourites, and every year. **Save to iPhone** puts a photo back.
 
 ```
 Photo Backup/
@@ -27,6 +28,7 @@ Photo Backup/
 
 - **Other files are never touched.** `BackupVolume` has no way to overwrite, rename or delete an existing file. The only files it can remove are its own unfinished copies.
 - **A photo can only be removed from the phone** if every file belonging to it was read back from this drive during the current check and is identical to what is on the phone now. Favourites, RAW photos, incomplete items, originals that are only in iCloud and broken-up bursts stay.
+- **Browsing only reads.** A photo put back on the phone is checked against its checksum first, and the copy on the drive stays.
 - **Losing the hidden list costs time, not data.** Existing files are recognised by name, month and contents.
 - **No internet.** CI fails if networking code appears.
 

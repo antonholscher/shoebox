@@ -16,4 +16,6 @@ These settle what no simulator can. Use a drive without anything important on it
 10. **Slo-mo.** Back up one untouched and one trimmed slo-mo video. Does the backup finish "with gaps"? The log then says why.
 11. **File sizes.** After a check, does the list say "Photos reports another file size"? That would mean iOS's own sizes are not exact, and the check must be relaxed.
 12. **Charging.** Does wireless charging work with the drive plugged in?
-13. **Wording.** Do the steps for emptying Recently Deleted match what Photos shows on this version of iOS?
+13. **Memories.** Scroll quickly through a big year. Is it fast enough? Open a photo, play a video and a Live Photo. Pull the cable while a video plays: the app must not crash.
+14. **Putting back.** Save a removed photo, a video, a Live Photo and an edited photo to the iPhone. Do they look right in Photos, with the right date and place? Can the edit still be undone? Back up again: it should say they were already on the drive.
+15. **Wording.** Do the steps for emptying Recently Deleted match what Photos shows on this version of iOS?

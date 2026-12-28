@@ -19,6 +19,13 @@ final class AppModel {
         case deleting(done: Int, total: Int)
     }
 
+    enum Screen: Hashable { case backup, memories }
+
+    enum SaveState: Equatable {
+        case saving, saved, alreadyThere
+        case failed(String)
+    }
+
     struct DeletionResult: Equatable {
         var removed = 0
         var bytes: Int64 = 0
@@ -48,6 +55,16 @@ final class AppModel {
     /// Why the last check of what can be removed failed.
     private(set) var reviewError: String?
     var alert: String?
+    var tab = Screen.backup
+    var isPicking = false
+    private(set) var itemsOnDrive = 0
+    /// Goes up whenever the drive may hold something new to browse.
+    private(set) var contents = 0
+    /// What became of photos put back on the phone, by the item's file on the drive.
+    private(set) var saves: [String: SaveState] = [:]
+    /// The identifiers iOS gave them, so that none is put back twice.
+    private var savedAs: [String: String] = [:]
+    var isSaving: Bool { saves.values.contains(.saving) }
     private var startWhenReady = false
     private var needsRescan = false
     /// Set after an absence, when photos may have been taken or edited.
@@ -165,6 +182,8 @@ final class AppModel {
         drive = new
         plan = nil; review = nil; scanError = nil; reviewError = nil
         if reportDrive != new.backup.id { report = nil }
+        saves = [:]
+        contents += 1
         Diagnostics.log("drive connected")
     }
 
@@ -178,6 +197,7 @@ final class AppModel {
         switch activity {
         case .backingUp, .checking, .deleting: return
         case .idle, .opening, .scanning:
+            tab = .backup
             startWhenReady = true
             await scanIfPossible()
         }
@@ -200,11 +220,12 @@ final class AppModel {
                     if case .scanning = self?.activity { self?.activity = .scanning(progress) }
                 }
             }
-            let plan = try await Task.detached {
+            let (plan, count) = try await Task.detached {
                 defer { withExtendedLifetime(drive) {} }
-                return try await engine.plan(stop: stop, progress: report)
+                return (try await engine.plan(stop: stop, progress: report), drive.backup.itemCount)
             }.value
             self.plan = plan
+            itemsOnDrive = count
             Diagnostics.log("scan: \(plan.new.count) new, \(plan.alreadyBackedUp.count) known, \(plan.newBytes) bytes, "
                 + "estimate=\(plan.isEstimate), \(Int(Date().timeIntervalSince(started))) s")
         } catch is CancellationError {
@@ -274,6 +295,7 @@ final class AppModel {
             self.lease = nil
             UIApplication.shared.isIdleTimerDisabled = false
             report = result
+            contents += 1
             onlyInICloud.formUnion(result.notOnPhone)
             activity = .idle
             if result.stop == .driveDisconnected { forgetDrive() } else { await scanIfPossible() }
@@ -453,6 +475,45 @@ final class AppModel {
         result.bytes += gone.reduce(0) { $0 + $1.bytes }
         result.message = result.removed < question.total ? "The rest was kept on your iPhone." : nil
         deletion = result
+    }
+
+    // MARK: Memories
+
+    /// Puts a photo from the drive back in the phone's library. The drive is only read.
+    func save(_ item: GalleryItem) async {
+        guard let drive, !isBusy, !isSaving else { return }
+        guard hasPhotoAccess else {
+            saves[item.id] = .failed("Allow access to all photos on the Backup tab first.")
+            return
+        }
+        saves[item.id] = .saving
+        let known = item.assets + [savedAs[item.id]].compactMap(\.self)
+        let result: SaveState
+        if await PhotoLibrary.remaining(of: known).isEmpty {
+            do {
+                savedAs[item.id] = try await PhotoLibrary.add(item, from: drive)
+                result = .saved
+                // To Photos it is a new item. The next backup recognises it by its contents.
+                needsRescan = true
+            } catch {
+                Diagnostics.log("save failed: \(Diagnostics.code(error))")
+                result = .failed(Self.explain(error))
+            }
+        } else {
+            result = .alreadyThere
+        }
+        // Another drive may have been chosen in the meantime.
+        if saves[item.id] == .saving { saves[item.id] = result }
+    }
+
+    private static func explain(_ error: any Error) -> String {
+        switch error {
+        case BackupDrive.CopyOutError.damaged: "The copy on the drive is damaged, so it was not saved."
+        case PhotoLibrary.AddError.noRoom: "There is not enough space on the iPhone."
+        case CocoaError.fileWriteOutOfSpace: "There is not enough space on the iPhone."
+        case is VolumeError: "The file could not be read from the drive."
+        default: "iOS could not save it (\(Diagnostics.code(error)))."
+        }
     }
 
     private func waitUntilActive() async {

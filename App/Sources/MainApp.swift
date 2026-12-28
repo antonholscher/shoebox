@@ -8,7 +8,7 @@ struct MainApp: App {
 
     var body: some Scene {
         WindowGroup {
-            HomeView()
+            RootView()
                 .environment(model)
                 .onChange(of: phase, initial: true) { _, phase in
                     switch phase {
@@ -18,6 +18,24 @@ struct MainApp: App {
                     }
                 }
         }
+    }
+}
+
+struct RootView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        TabView(selection: $model.tab) {
+            Tab("Backup", systemImage: "externaldrive", value: AppModel.Screen.backup) { HomeView() }
+            Tab("Memories", systemImage: "photo.stack", value: AppModel.Screen.memories) { MemoriesView() }
+        }
+        .fileImporter(isPresented: $model.isPicking, allowedContentTypes: [.folder]) { result in
+            Task { await model.pick(result) }
+        }
+        .alert("Something went wrong", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
+            Button("OK") {}
+        } message: { Text(model.alert ?? "") }
     }
 }
 

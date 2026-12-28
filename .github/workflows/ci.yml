@@ -75,7 +75,17 @@ jobs:
         timeout-minutes: 35
         run: |
           date; xcrun simctl boot "$SIM"; xcrun simctl bootstatus "$SIM" -b | tail -3
-          date; xcrun simctl addmedia "$SIM" UITests/Media/*.jpg
+          date; python3 - <<'PY'
+          # A photo taken on this day last year, for the Memories tab.
+          import datetime
+          now = datetime.date.today()
+          day = datetime.date(now.year - 1, now.month, min(now.day, 28) if now.month == 2 else now.day)
+          data = open('UITests/Media/snow-2024.jpg', 'rb').read()
+          new = data.replace(b'2024:12:24', day.strftime('%Y:%m:%d').encode())
+          assert new != data
+          open('UITests/Media/last-year.jpg', 'wb').write(new)
+          PY
+          xcrun simctl addmedia "$SIM" UITests/Media/*.jpg
           date
           # A newly started simulator is busy for minutes, and neither its photo service nor the test
           # tools answer reliably until then. The load was 35 in a run that passed and 136 in one that lost the app.

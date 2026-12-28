@@ -84,7 +84,8 @@ jobs:
           codesign -dvvv "$signed" 2>&1 | sed -E 's/^(Authority=[^:]*):.*/\1/' | grep -E '^(Authority|Signature|CodeDirectory|Sealed|TeamIdentifier)' || true
           codesign -d --entitlements - --xml "$signed" 2>/dev/null | plutil -convert xml1 -o - - || true
           codesign --verify --deep --strict --verbose=2 "$signed"
-          codesign -dvv "$signed" 2>&1 | grep -qE '^Authority=(Apple|iPhone) Distribution' || { echo "::error::The app was not signed for distribution"; exit 1; }
+          info=$(codesign -dvv "$signed" 2>&1)
+          grep -qE '^Authority=(Apple|iPhone) Distribution' <<< "$info" || { echo "::error::The app was not signed for distribution"; exit 1; }
 
           plutil -replace destination -string upload "$RUNNER_TEMP/export.plist"
           export_app upload
