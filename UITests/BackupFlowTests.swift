@@ -86,6 +86,7 @@ final class BackupFlowTests: XCTestCase {
         app.buttons["Back Up Now"].tapWhenReady()
         XCTAssertTrue(app.staticTexts["1 was already on the drive."].waitForExistence(timeout: 60), app.debugDescription)
         XCTAssertTrue(app.staticTexts["allBackedUp"].waitForExistence(timeout: 60), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["allBackedUp"].label.hasPrefix("1 item on this iPhone is"), app.staticTexts["allBackedUp"].label)
         XCTAssertTrue(app.staticTexts["The backup holds \(count) items in total."].exists, app.debugDescription)
         snapshot("11-recognised")
     }

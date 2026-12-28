@@ -128,10 +128,10 @@ struct HomeView: View {
         if plan.new.isEmpty {
             Card(icon: "checkmark.circle.fill", title: known == 0 ? "Nothing new to back up" : "Everything is backed up", tint: .green) {
                 if known > 0 {
-                    Text("\(known) items on this iPhone are also on \(model.drive?.name ?? "the drive").")
+                    Text("\(known == 1 ? "1 item on this iPhone is" : "\(known) items on this iPhone are") also on \(model.drive?.name ?? "the drive").")
                         .accessibilityIdentifier("allBackedUp")
                 }
-                Text("The backup holds \(model.itemsOnDrive) items in total.").foregroundStyle(.secondary)
+                Text("The backup holds \(items(model.itemsOnDrive)) in total.").foregroundStyle(.secondary)
                 incompleteNote(plan)
             }
         } else {
@@ -144,7 +144,7 @@ struct HomeView: View {
                     BigButton("Choose Years") { isChoosingYears = true }
                     let count = plan.countFitting(bytes: plan.fittingBytes)
                     if count > 0 {
-                        Button("Back Up What Fits (about \(count) items)") {
+                        Button("Back Up What Fits (about \(items(count)))") {
                             model.backUp(.oldestFitting(bytes: plan.fittingBytes))
                         }
                         .buttonStyle(.bordered).controlSize(.large)
@@ -179,7 +179,7 @@ struct HomeView: View {
 
 @MainActor @ViewBuilder private func incompleteNote(_ plan: BackupPlan) -> some View {
     if !plan.incomplete.isEmpty {
-        Text("\(plan.incomplete.count) items were copied, but Photos is missing part of them, such as the video of a Live Photo. They always stay on the iPhone.")
+        Text("Photos is missing part of \(items(plan.incomplete.count)), such as the video of a Live Photo. What exists was copied. Anything with a missing part stays on the iPhone.")
             .font(.footnote).foregroundStyle(.secondary)
     }
 }
@@ -241,7 +241,7 @@ private struct RunningCard: View {
     var body: some View {
         Card(icon: "arrow.right.circle", title: "Backing up") {
             ProgressView(value: progress.fraction)
-            Text("\(progress.done) of \(progress.total) items").monospacedDigit().foregroundStyle(.secondary)
+            Text("\(progress.done) of \(items(progress.total))").monospacedDigit().foregroundStyle(.secondary)
             switch model.background {
             case .waiting: Text("Keep the app open for a moment.")
             case .granted: Text("You can use other apps now. For a long backup, it is safest to leave this screen open.")
@@ -301,7 +301,11 @@ private struct ReportCard: View {
     var body: some View {
         let good = report.stop == nil && !hasGaps
         Card(icon: good ? "checkmark.seal.fill" : "exclamationmark.circle", title: title, tint: good ? .green : .orange) {
-            Text("\(report.copied) copied and verified, \(size(report.copiedBytes)).").accessibilityIdentifier("copied")
+            if report.copied > 0 {
+                Text("\(report.copied) copied and verified, \(size(report.copiedBytes)).").accessibilityIdentifier("copied")
+            } else if report.recognized == 0 {
+                Text("Nothing was copied.").accessibilityIdentifier("copied")
+            }
             if report.stop == .stoppedByUser, model.pausedInBackground {
                 Text("iOS ended it while the app was in the background. Start the backup again to continue.")
             }
@@ -336,6 +340,8 @@ private struct ReportCard: View {
 }
 
 // MARK: Building blocks
+
+func items(_ count: Int) -> String { count == 1 ? "1 item" : "\(count) items" }
 
 struct Card<Content: View>: View {
     let icon: String

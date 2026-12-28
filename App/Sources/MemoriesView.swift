@@ -142,7 +142,7 @@ private struct Cover: View {
             .overlay(alignment: .bottomLeading) {
                 VStack(alignment: .leading) {
                     Text(title).font(.title3.bold())
-                    Text(count == 1 ? "1 item" : "\(count) items").font(.footnote)
+                    Text(items(count)).font(.footnote)
                 }
                 .foregroundStyle(.white)
                 .padding(12)
@@ -152,7 +152,7 @@ private struct Cover: View {
             .clipShape(.rect(cornerRadius: 20))
             .contentShape(.rect(cornerRadius: 20))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(title), \(count == 1 ? "1 item" : "\(count) items")")
+            .accessibilityLabel("\(title), \(items(count))")
             .accessibilityAddTraits(.isButton)
     }
 }
