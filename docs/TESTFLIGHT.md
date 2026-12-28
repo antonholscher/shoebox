@@ -37,8 +37,10 @@ On an iPhone, the `.p8` file may not open. In Files, open the folder's **…** m
 ## 4. Build and install
 
 1. In this repository, open **Actions** > **TestFlight** > **Run workflow**.
-2. In App Store Connect, open the app's **TestFlight** tab, create an **Internal Testing** group and add yourself.
+2. The first time, it makes an internal testing group and invites the account holder by email. You can add others in App Store Connect, under the app's **TestFlight** tab.
 3. Install Apple's TestFlight app on the iPhone and accept the invitation. Each build works for 90 days.
+
+The run also makes one distribution certificate and one profile, both named "App build", in your Apple account, and uses them again every time. Leave them there. [Tools/testflight.py](../Tools/testflight.py) explains why.
 
 If a run is cancelled after about 15 minutes with "not acquired by Runner", GitHub had no free Mac. Nothing is wrong with the app: tap **Re-run jobs**.
 
