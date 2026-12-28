@@ -31,7 +31,17 @@ jobs:
             [ -n "${!name}" ] || { echo "::error::$name is not set. See docs/TESTFLIGHT.md"; missing=1; }
           done
           [ -z "$missing" ]
-      - name: Build, sign and upload
+      - name: Build
+        env:
+          BUNDLE_ID: ${{ vars.BUNDLE_ID }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -o pipefail
+          xcodebuild archive -project PhotoBackup.xcodeproj -scheme PhotoBackup -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" APP_BUNDLE_ID="$BUNDLE_ID" DEVELOPMENT_TEAM="$TEAM_ID" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" CODE_SIGNING_ALLOWED=NO 2>&1 | Tools/annotate.sh
+      # Not with Xcode's own export, which breaks on names such as "Åsa" or "Björn": see Tools/testflight.py.
+      - name: Sign and upload
         env:
           BUNDLE_ID: ${{ vars.BUNDLE_ID }}
           TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
@@ -40,50 +50,47 @@ jobs:
           KEY: ${{ secrets.ASC_KEY_P8 }}
         run: |
           set -eo pipefail
-          key="$RUNNER_TEMP/AuthKey.p8"
-          trap 'rm -f "$key"' EXIT
-          (umask 077; printf '%s\n' "$KEY" > "$key")
-          auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID")
-          cat > "$RUNNER_TEMP/export.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>method</key><string>app-store-connect</string>
-            <key>destination</key><string>export</string>
-            <key>signingStyle</key><string>automatic</string>
-            <key>teamID</key><string>$TEAM_ID</string>
-            <key>testFlightInternalTestingOnly</key><true/>
-          </dict></plist>
-          PLIST
-          xcodebuild archive -project PhotoBackup.xcodeproj -scheme PhotoBackup -destination 'generic/platform=iOS' \
-            -archivePath "$RUNNER_TEMP/App.xcarchive" APP_BUNDLE_ID="$BUNDLE_ID" DEVELOPMENT_TEAM="$TEAM_ID" \
-            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" CODE_SIGNING_ALLOWED=NO 2>&1 | Tools/annotate.sh
-          app="$RUNNER_TEMP/App.xcarchive/Products/Applications/PhotoBackup.app"
-          # The export keeps the permissions and the requirement of the signature it replaces.
-          cat > "$RUNNER_TEMP/app.entitlements" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>application-identifier</key><string>$TEAM_ID.$BUNDLE_ID</string>
-            <key>com.apple.developer.team-identifier</key><string>$TEAM_ID</string>
-          </dict></plist>
-          PLIST
-          export_app() {
-            xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" -exportPath "$RUNNER_TEMP/$1" \
-              -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" 2>&1 | Tools/annotate.sh
-          }
-          check() {
-            export_app "$1"
-            unzip -q "$RUNNER_TEMP/$1"/*.ipa -d "$RUNNER_TEMP/$1/ipa"
-            Tools/check-signature.sh "$RUNNER_TEMP/$1/ipa/Payload/PhotoBackup.app"
-          }
-          # The real signing happens only at export, for distribution, so no development certificates pile up.
-          # First to a file, to check it before Apple does.
-          if ! check unsigned; then
-            requirement="designated => identifier \"$BUNDLE_ID\" and anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\" and certificate 1[field.1.2.840.113635.100.6.2.1] exists"
-            codesign --force --sign - --entitlements "$RUNNER_TEMP/app.entitlements" --generate-entitlement-der -r="$requirement" "$app"
-            check explicit || { echo "::error::The signature is not valid, so nothing was uploaded"; exit 1; }
-          fi
+          umask 077
+          keys="$RUNNER_TEMP/keys"; chain="$RUNNER_TEMP/app.keychain-db"
+          trap 'security delete-keychain "$chain" 2>/dev/null; rm -rf "$keys"' EXIT
+          python3 Tools/testflight.py prepare "$keys"
 
-          plutil -replace destination -string upload "$RUNNER_TEMP/export.plist"
-          export_app upload
+          # A keychain that only exists during this step.
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$chain"
+          security set-keychain-settings -lut 3600 "$chain"
+          security unlock-keychain -p "$password" "$chain"
+          /usr/bin/openssl pkcs12 -export -inkey "$keys/key.pem" -in "$keys/cert.pem" -out "$keys/both.p12" -passout "pass:$password"
+          security import "$keys/both.p12" -k "$chain" -P "$password" -T /usr/bin/codesign > /dev/null
+          issuer=$(/usr/bin/openssl x509 -in "$keys/cert.pem" -noout -issuer | grep -oE 'OU ?= ?G[0-9]+' | grep -oE 'G[0-9]+')
+          curl -fsS "https://www.apple.com/certificateauthority/AppleWWDRCA$issuer.cer" -o "$keys/apple.cer"
+          security import "$keys/apple.cer" -k "$chain" > /dev/null
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$chain" > /dev/null
+          security list-keychains -d user -s "$chain" $(security list-keychains -d user | tr -d '"')
+
+          mkdir "$RUNNER_TEMP/Payload"
+          app="$RUNNER_TEMP/Payload/PhotoBackup.app"
+          cp -R "$RUNNER_TEMP/App.xcarchive/Products/Applications/PhotoBackup.app" "$app"
+          chmod -R u+rwX,go+rX "$app"
+          # Everything is linked into the app itself. Anything nested would need a signature of its own.
+          nested=$(find "$app" -name '*.dylib' -o -name '*.framework' -o -name '*.appex')
+          [ -z "$nested" ] || { echo "::error::Nested code is not signed by this script: $nested"; exit 1; }
+          install -m 644 "$keys/app.mobileprovision" "$app/embedded.mobileprovision"
+          identity=$(/usr/bin/openssl x509 -in "$keys/cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+          requirement="designated => identifier \"$BUNDLE_ID\" and anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\" and certificate 1[field.1.2.840.113635.100.6.2.1] exists"
+          codesign --force --sign "$identity" --keychain "$chain" --timestamp=none --generate-entitlement-der \
+            --entitlements "$keys/app.entitlements" -r="$requirement" "$app"
+          Tools/check-signature.sh "$app" || { echo "::error::The signature is not valid, so nothing was uploaded"; exit 1; }
+
+          (cd "$RUNNER_TEMP" && zip -qry App.ipa Payload)
+          printf '%s\n' "$KEY" > "$keys/AuthKey_$KEY_ID.p8"
+          export API_PRIVATE_KEYS_DIR="$keys"
+          xcrun altool --upload-app -f "$RUNNER_TEMP/App.ipa" -t ios --apiKey "$KEY_ID" --apiIssuer "$ISSUER_ID" 2>&1 | tee "$RUNNER_TEMP/upload.txt" \
+            || { echo "::error::Upload failed: $(grep -m1 -iE 'error' "$RUNNER_TEMP/upload.txt")"; xcrun altool --help | head -60; exit 1; }
+      - name: Wait for Apple and invite the owner
+        env:
+          BUNDLE_ID: ${{ vars.BUNDLE_ID }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          KEY: ${{ secrets.ASC_KEY_P8 }}
+        run: python3 Tools/testflight.py invite
