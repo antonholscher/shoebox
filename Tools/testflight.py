@@ -14,6 +14,7 @@ The log is public: never print names, addresses or keys.
 
   testflight.py prepare <folder>   key.pem, cert.pem, app.mobileprovision, app.entitlements
   testflight.py invite             after an upload: waits for the build, lets the account holder test it
+  testflight.py tester             lets one more person test: see .github/workflows/tester.yml
 """
 import base64, hashlib, hmac, json, os, pathlib, secrets, subprocess, sys, time
 import urllib.error, urllib.parse, urllib.request
@@ -256,10 +257,59 @@ def invite():
     print('Invited the account holder')
 
 
+def tester():
+    """Adds the person whose encrypted address is in ADDRESS. Without one, prints the key to encrypt it with.
+
+    An internal tester must first be a user in App Store Connect, so the first run invites them as one and
+    a second run, after they accept, adds them to the testing group.
+    """
+    key = signing_key('tester address ' + p8()[0])
+    path = pathlib.Path(env['RUNNER_TEMP']) / 'address.pem'
+    path.touch(0o600)
+    path.write_text(key)
+    if not env.get('ADDRESS'):
+        print(openssl('rsa', '-in', str(path), '-pubout').decode())
+        return
+    email = openssl('pkeyutl', '-decrypt', '-inkey', str(path), '-pkeyopt', 'rsa_padding_mode:oaep', '-pkeyopt', 'rsa_oaep_md:sha256',
+                    data=base64.b64decode(env['ADDRESS'])).decode().strip()
+    print('::add-mask::' + email)
+    app = next((a for a in find('apps', bundleId=env['BUNDLE_ID']) if a['attributes']['bundleId'] == env['BUNDLE_ID']), None)
+    group = next((g for g in find('betaGroups', app=app['id']) if g['attributes']['isInternalGroup']), None) if app else None
+    if not group:
+        fail('Run the TestFlight workflow first')
+    users = [u['attributes'] for u in find('users')]
+    user = next((u for u in users if u['username'].lower() == email.lower()), None)
+    if user:
+        print('This person is a user in App Store Connect, account holder:', 'ACCOUNT_HOLDER' in user['roles'])
+        members = call('GET', f"/v1/betaGroups/{group['id']}/betaTesters?limit=200")['data']
+        member = next((m['attributes'] for m in members if (m['attributes'].get('email') or '').lower() == email.lower()), None)
+        if member:
+            print('Already in the testing group, state:', member.get('state'))
+            return
+        call('POST', '/v1/betaTesters', {'data': {
+            'type': 'betaTesters', 'attributes': {'email': user['username'], 'firstName': user['firstName'], 'lastName': user['lastName']},
+            'relationships': {'betaGroups': {'data': [{'type': 'betaGroups', 'id': group['id']}]}}}})
+        print('Added to the testing group. Apple sends the TestFlight invitation by email.')
+        return
+    pending = next((i['attributes'] for i in find('userInvitations') if i['attributes']['email'].lower() == email.lower()), None)
+    if pending:
+        print('Already invited to App Store Connect, not accepted yet. Expires', pending['expirationDate'])
+        return
+    # Marketing is the narrowest role that Apple lists for internal testers, and it sees this app only.
+    owner = next(u for u in users if 'ACCOUNT_HOLDER' in u['roles'])
+    call('POST', '/v1/userInvitations', {'data': {
+        'type': 'userInvitations', 'attributes': {'email': email, 'firstName': owner['firstName'], 'lastName': owner['lastName'],
+                                                  'roles': ['MARKETING'], 'allAppsVisible': False, 'provisioningAllowed': False},
+        'relationships': {'visibleApps': {'data': [{'type': 'apps', 'id': app['id']}]}}}})
+    print('Invited to App Store Connect. Once they accept, run this again.')
+
+
 if __name__ == '__main__':
     if sys.argv[1:2] == ['prepare']:
         prepare(sys.argv[2])
     elif sys.argv[1:] == ['invite']:
         invite()
+    elif sys.argv[1:] == ['tester']:
+        tester()
     else:
         sys.exit(__doc__)

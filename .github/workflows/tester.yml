@@ -1,0 +1,28 @@
+# Lets the owner's other Apple account test the app. Started by hand, on main.
+# Run once without an address to get a public key. Encrypt the address with it (RSA-OAEP, SHA-256, base64),
+# so that it never appears in this public repository or its logs, and run again with the result.
+name: Tester
+on:
+  workflow_dispatch:
+    inputs:
+      address: { description: Encrypted address, required: false }
+permissions: { contents: read }
+concurrency: { group: testflight }
+
+jobs:
+  tester:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: testflight
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          [ -z "$BUNDLE_ID" ] || echo "::add-mask::$BUNDLE_ID"
+          python3 Tools/testflight.py tester
+        env:
+          ADDRESS: ${{ inputs.address }}
+          BUNDLE_ID: ${{ vars.BUNDLE_ID }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          KEY: ${{ secrets.ASC_KEY_P8 }}
