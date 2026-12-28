@@ -24,5 +24,7 @@ for name in names:
           '| certificate ascii', real.isascii(), 'composed', n('NFC', real) == real,
           '| requirement ascii', name.isascii(), 'composed', n('NFC', name) == name, '| lengths', len(real), len(name))
 P
-codesign --verify --deep --strict --verbose=2 "$app" 2>&1 | sed 's/.*\.app: /verify: /'
-codesign --verify --deep --strict "$app" 2>/dev/null && grep -qE '^Authority=(Apple|iPhone) Distribution' <<< "$info"
+# Only this level of detail also tests the requirement, as Apple does.
+verdict=$(codesign --verify --deep --strict --verbose=2 "$app" 2>&1); code=$?
+sed 's/.*\.app: /verify: /' <<< "$verdict"
+[ "$code" = 0 ] && grep -qE '^Authority=(Apple|iPhone) Distribution' <<< "$info"
