@@ -25,6 +25,8 @@ jobs:
           ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           KEY: ${{ secrets.ASC_KEY_P8 }}
         run: |
+          # The log is public. (An empty mask would hide everything.)
+          for value in "$BUNDLE_ID" "$TEAM_ID"; do [ -z "$value" ] || echo "::add-mask::$value"; done
           for name in BUNDLE_ID TEAM_ID KEY_ID ISSUER_ID KEY; do
             [ -n "${!name}" ] || { echo "::error::$name is not set. See docs/TESTFLIGHT.md"; missing=1; }
           done
@@ -47,7 +49,7 @@ jobs:
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
             <key>method</key><string>app-store-connect</string>
-            <key>destination</key><string>upload</string>
+            <key>destination</key><string>export</string>
             <key>signingStyle</key><string>automatic</string>
             <key>teamID</key><string>$TEAM_ID</string>
             <key>testFlightInternalTestingOnly</key><true/>
@@ -56,6 +58,33 @@ jobs:
           xcodebuild archive -project PhotoBackup.xcodeproj -scheme PhotoBackup -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/App.xcarchive" APP_BUNDLE_ID="$BUNDLE_ID" DEVELOPMENT_TEAM="$TEAM_ID" \
             CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" CODE_SIGNING_ALLOWED=NO 2>&1 | Tools/annotate.sh
-          # Signing happens only here, for distribution, so no development certificates pile up.
-          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" -exportPath "$RUNNER_TEMP/export" \
-            -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" 2>&1 | Tools/annotate.sh
+          app="$RUNNER_TEMP/App.xcarchive/Products/Applications/PhotoBackup.app"
+          # Without a signature of any kind, the export has no permissions to carry over.
+          cat > "$RUNNER_TEMP/app.entitlements" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>application-identifier</key><string>$TEAM_ID.$BUNDLE_ID</string>
+            <key>com.apple.developer.team-identifier</key><string>$TEAM_ID</string>
+          </dict></plist>
+          PLIST
+          find "$app" -name '*.dylib' -o -name '*.framework' -o -name '*.appex'
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/app.entitlements" --generate-entitlement-der "$app"
+
+          # The real signing happens only here, for distribution, so no development certificates pile up.
+          # First to a file, to check it before Apple does.
+          export_app() {
+            xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" -exportPath "$RUNNER_TEMP/$1" \
+              -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" 2>&1 | Tools/annotate.sh
+          }
+          export_app check
+          unzip -q "$RUNNER_TEMP"/check/*.ipa -d "$RUNNER_TEMP/ipa"
+          signed="$RUNNER_TEMP/ipa/Payload/PhotoBackup.app"
+          # The certificate's name holds the developer's own name, so only its kind is shown.
+          codesign -dvvv "$signed" 2>&1 | sed -E 's/^(Authority=[^:]*):.*/\1/' | grep -E '^(Authority|Signature|CodeDirectory|Sealed|TeamIdentifier)' || true
+          codesign -d --entitlements - --xml "$signed" 2>/dev/null | plutil -convert xml1 -o - - || true
+          codesign --verify --deep --strict --verbose=2 "$signed"
+          codesign -dvv "$signed" 2>&1 | grep -qE '^Authority=(Apple|iPhone) Distribution' || { echo "::error::The app was not signed for distribution"; exit 1; }
+
+          plutil -replace destination -string upload "$RUNNER_TEMP/export.plist"
+          export_app upload
