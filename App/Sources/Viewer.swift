@@ -17,22 +17,34 @@ struct Viewer: View {
 
     private var item: GalleryItem? { opened.items.first { $0.id == current } }
 
+    /// The shown page and its neighbours. Only these hold a full-size picture.
+    private var nearby: Set<String> {
+        guard let index = opened.items.firstIndex(where: { $0.id == current }) else { return [opened.start] }
+        return Set(opened.items[max(0, index - 1)...min(opened.items.count - 1, index + 1)].map(\.id))
+    }
+
     var body: some View {
         NavigationStack {
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 0) {
-                    ForEach(opened.items) { item in
-                        if let drive = model.drive {
-                            Page(item: item, drive: drive, player: item.id == current ? player : nil) { play(item, on: drive) }
-                                .containerRelativeFrame([.horizontal, .vertical])
+            // The full screen, so that a page is exactly as wide as one swipe.
+            GeometryReader { screen in
+                if let drive = model.drive {
+                    let near = nearby
+                    ScrollView(.horizontal) {
+                        LazyHStack(spacing: 0) {
+                            ForEach(opened.items) { item in
+                                Page(item: item, drive: drive, isNear: near.contains(item.id), player: item.id == current ? player : nil) {
+                                    play(item, on: drive)
+                                }
+                                .frame(width: screen.size.width, height: screen.size.height)
+                            }
                         }
+                        .scrollTargetLayout()
                     }
+                    .scrollTargetBehavior(.paging)
+                    .scrollPosition(id: $current)
+                    .scrollIndicators(.hidden)
                 }
-                .scrollTargetLayout()
             }
-            .scrollTargetBehavior(.paging)
-            .scrollPosition(id: $current)
-            .scrollIndicators(.hidden)
             .ignoresSafeArea()
             .background(.black)
             .toolbar {
@@ -49,6 +61,7 @@ struct Viewer: View {
             .safeAreaInset(edge: .bottom) { if let item { actions(item) } }
         }
         .preferredColorScheme(.dark)
+        .onAppear { model.forgetSaves() }
         .onChange(of: current) { stop() }
         .onDisappear { stop() }
     }
@@ -70,10 +83,14 @@ struct Viewer: View {
                 case .saved, .alreadyThere, .saving: EmptyView()
                 default:
                     Button("Save to iPhone", systemImage: "square.and.arrow.down") { Task { await model.save(item) } }
-                        .disabled(model.isBusy || model.isSaving)
+                        .disabled(!model.canSave)
                 }
             }
             .buttonStyle(.bordered).controlSize(.large)
+            if model.saves[item.id] == nil, model.mayMissDuplicates {
+                Text("This iPhone's photos have not been matched with the drive yet, so this one may already be here. A backup matches them.")
+                    .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
         }
         .padding()
         .frame(maxWidth: .infinity)
@@ -99,6 +116,7 @@ struct Viewer: View {
 private struct Page: View {
     let item: GalleryItem
     let drive: ConnectedDrive
+    let isNear: Bool
     let player: AVPlayer?
     let play: () -> Void
     @State private var image: UIImage?
@@ -129,7 +147,8 @@ private struct Page: View {
                 .accessibilityLabel("Play video")
             }
         }
-        .task(id: item.id) {
+        .task(id: isNear) {
+            guard isNear else { image = nil; return }
             let found = await DriveImages.shared.full(item, on: drive)
             guard !Task.isCancelled else { return }
             image = found

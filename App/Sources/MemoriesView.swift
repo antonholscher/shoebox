@@ -182,6 +182,8 @@ private struct Thumbnail: View {
                 image = found
                 isMissing = found == nil
             }
+            // Only the cache decides how many pictures stay in memory.
+            .onDisappear { image = nil }
     }
 }
 

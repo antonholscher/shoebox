@@ -10,6 +10,7 @@ final class DriveImages {
     static let shared = DriveImages()
     private let cache = NSCache<NSString, UIImage>()
     private let lanes = Lanes(4)
+    private let fullLanes = Lanes(2)
 
     private init() { cache.totalCostLimit = 150_000_000 }
 
@@ -25,8 +26,12 @@ final class DriveImages {
         return image
     }
 
-    nonisolated func full(_ item: GalleryItem, on drive: ConnectedDrive) async -> UIImage? {
-        await Self.load(item, on: drive, pixels: 3000)
+    /// Not kept: one picture takes about 30 MB.
+    func full(_ item: GalleryItem, on drive: ConnectedDrive) async -> UIImage? {
+        await fullLanes.enter()
+        let image = Task.isCancelled ? nil : await Self.load(item, on: drive, pixels: 3000)
+        await fullLanes.leave()
+        return image
     }
 
     /// For playing. A movie file can point at other files or addresses; those are never followed.

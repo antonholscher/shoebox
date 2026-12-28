@@ -62,9 +62,8 @@ final class AppModel {
     private(set) var contents = 0
     /// What became of photos put back on the phone, by the item's file on the drive.
     private(set) var saves: [String: SaveState] = [:]
-    /// The identifiers iOS gave them, so that none is put back twice.
-    private var savedAs: [String: String] = [:]
-    var isSaving: Bool { saves.values.contains(.saving) }
+    /// True until Photos has answered, even if the drive is gone by then.
+    private(set) var isSaving = false
     private var startWhenReady = false
     private var needsRescan = false
     /// Set after an absence, when photos may have been taken or edited.
@@ -138,7 +137,8 @@ final class AppModel {
                     (mark?.hasChanges() ?? true) || (try? backup.volume.freeBytes()) != free
                 }).value { needsRescan = true }
             }
-            if needsRescan, review == nil, !isBusy { await scanIfPossible() }
+            // Not while browsing: a scan after every photo put back would only slow the drive down.
+            if needsRescan, review == nil, !isBusy, tab == .backup { await scanIfPossible() }
         } else {
             guard TestSupport.isActive || DriveAccess.hasPickedBefore else { return }
             let found = TestSupport.isActive
@@ -481,17 +481,23 @@ final class AppModel {
 
     /// Puts a photo from the drive back in the phone's library. The drive is only read.
     func save(_ item: GalleryItem) async {
-        guard let drive, !isBusy, !isSaving else { return }
+        guard let drive, canSave else { return }
         guard hasPhotoAccess else {
             saves[item.id] = .failed("Allow access to all photos on the Backup tab first.")
             return
         }
+        guard !deletionBlocked else {
+            saves[item.id] = .failed("Photos has not answered an earlier question. Close the app completely, open it again and retry.")
+            return
+        }
+        isSaving = true
+        defer { isSaving = false }
         saves[item.id] = .saving
-        let known = item.assets + [savedAs[item.id]].compactMap(\.self)
+        let known = item.assets + [Self.savedAs[item.file.sha256]].compactMap(\.self)
         let result: SaveState
         if await PhotoLibrary.remaining(of: known).isEmpty {
             do {
-                savedAs[item.id] = try await PhotoLibrary.add(item, from: drive)
+                Self.savedAs[item.file.sha256] = try await PhotoLibrary.add(item, from: drive)
                 result = .saved
                 // To Photos it is a new item. The next backup recognises it by its contents.
                 needsRescan = true
@@ -504,6 +510,26 @@ final class AppModel {
         }
         // Another drive may have been chosen in the meantime.
         if saves[item.id] == .saving { saves[item.id] = result }
+    }
+
+    var canSave: Bool {
+        switch activity {
+        case .idle, .scanning: !isSaving
+        default: false
+        }
+    }
+
+    /// Whether a photo may be on the phone without the app knowing, as after moving to a new iPhone.
+    var mayMissDuplicates: Bool { plan.map { $0.alreadyBackedUp.isEmpty && !$0.new.isEmpty } ?? false }
+
+    /// Forgets how earlier attempts ended, because photos may have been removed since.
+    func forgetSaves() { saves = saves.filter { $0.value == .saving } }
+
+    /// The identifiers iOS gave to photos put back, by contents. Kept until the next backup and beyond, so
+    /// that none is put back twice.
+    private static var savedAs: [String: String] {
+        get { UserDefaults.standard.dictionary(forKey: "putBack") as? [String: String] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: "putBack") }
     }
 
     private static func explain(_ error: any Error) -> String {
