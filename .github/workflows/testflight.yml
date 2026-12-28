@@ -59,7 +59,7 @@ jobs:
             -archivePath "$RUNNER_TEMP/App.xcarchive" APP_BUNDLE_ID="$BUNDLE_ID" DEVELOPMENT_TEAM="$TEAM_ID" \
             CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" CODE_SIGNING_ALLOWED=NO 2>&1 | Tools/annotate.sh
           app="$RUNNER_TEMP/App.xcarchive/Products/Applications/PhotoBackup.app"
-          # Without a signature of any kind, the export has no permissions to carry over.
+          # The export keeps the permissions and the requirement of the signature it replaces.
           cat > "$RUNNER_TEMP/app.entitlements" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -68,24 +68,22 @@ jobs:
             <key>com.apple.developer.team-identifier</key><string>$TEAM_ID</string>
           </dict></plist>
           PLIST
-          find "$app" -name '*.dylib' -o -name '*.framework' -o -name '*.appex'
-          codesign --force --sign - --entitlements "$RUNNER_TEMP/app.entitlements" --generate-entitlement-der "$app"
-
-          # The real signing happens only here, for distribution, so no development certificates pile up.
-          # First to a file, to check it before Apple does.
           export_app() {
             xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" -exportPath "$RUNNER_TEMP/$1" \
               -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" 2>&1 | Tools/annotate.sh
           }
-          export_app check
-          unzip -q "$RUNNER_TEMP"/check/*.ipa -d "$RUNNER_TEMP/ipa"
-          signed="$RUNNER_TEMP/ipa/Payload/PhotoBackup.app"
-          # The certificate's name holds the developer's own name, so only its kind is shown.
-          codesign -dvvv "$signed" 2>&1 | sed -E 's/^(Authority=[^:]*):.*/\1/' | grep -E '^(Authority|Signature|CodeDirectory|Sealed|TeamIdentifier)' || true
-          codesign -d --entitlements - --xml "$signed" 2>/dev/null | plutil -convert xml1 -o - - || true
-          codesign --verify --deep --strict --verbose=2 "$signed"
-          info=$(codesign -dvv "$signed" 2>&1)
-          grep -qE '^Authority=(Apple|iPhone) Distribution' <<< "$info" || { echo "::error::The app was not signed for distribution"; exit 1; }
+          check() {
+            export_app "$1"
+            unzip -q "$RUNNER_TEMP/$1"/*.ipa -d "$RUNNER_TEMP/$1/ipa"
+            Tools/check-signature.sh "$RUNNER_TEMP/$1/ipa/Payload/PhotoBackup.app"
+          }
+          # The real signing happens only at export, for distribution, so no development certificates pile up.
+          # First to a file, to check it before Apple does.
+          if ! check unsigned; then
+            requirement="designated => identifier \"$BUNDLE_ID\" and anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\" and certificate 1[field.1.2.840.113635.100.6.2.1] exists"
+            codesign --force --sign - --entitlements "$RUNNER_TEMP/app.entitlements" --generate-entitlement-der -r="$requirement" "$app"
+            check explicit || { echo "::error::The signature is not valid, so nothing was uploaded"; exit 1; }
+          fi
 
           plutil -replace destination -string upload "$RUNNER_TEMP/export.plist"
           export_app upload
